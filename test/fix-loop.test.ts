@@ -241,6 +241,38 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     expect(run.state.report).toContain('[Offload Fix Loop] PARTIAL / UNRESOLVED')
   })
 
+  it('rolls back an interrupted round and reserves time to return its receipt', async () => {
+    const file = 'src/app.mjs'
+    const original = 'export const answer = 1\n'
+    await writeFile(join(workDir, file), original)
+    await writeFile(join(workDir, 'check.mjs'), [
+      "import { answer } from './src/app.mjs'",
+      "if (answer === 1) { console.error('Tests  3 failed'); process.exit(1) }",
+      'setTimeout(() => {}, 30_000)',
+    ].join('\n'))
+    const defaultConfig = resolveOffloadConfig()
+    const run = await runFixLoop({
+      input: { cwd: workDir, commands: ['node check.mjs'], targetFiles: [file] },
+      config: { ...defaultConfig, fixLoop: { ...defaultConfig.fixLoop, timeoutMs: 2_200 } },
+      llmClient: {
+        label: 'mock-flash',
+        async complete() {
+          return {
+            model: DEFAULT_OFFLOAD_MODEL,
+            text: JSON.stringify({ edits: [{ file, old_string: 'answer = 1', new_string: 'answer = 2' }] }),
+          }
+        },
+      },
+    })
+    expect(run.state.stopReason).toBe('budget')
+    expect(run.state.incompleteChecks?.[0]?.timedOut).toBe(true)
+    expect(run.state.currentFailureScore).toBe(3)
+    expect(run.state.attempts[0]?.status).toBe('rolled-back')
+    expect(run.state.report).toContain('TIMEOUT `node check.mjs`')
+    expect(run.state.unifiedDiff).toBe('')
+    expect(await readFile(join(workDir, file), 'utf8')).toBe(original)
+  })
+
   it('reuses fresh initialCachedChecks to skip redundant initial check execution while still running live verification after edits', async () => {
     await writeFile(join(workDir, 'src/utils/v.mjs'), 'export const ok = false\n')
     await writeFile(
@@ -359,7 +391,7 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     expect(synthesizeFastTestCommand(['pnpm exec tsc --noEmit', 'pnpm test'], 'src/a.test.ts')).toBeUndefined()
   })
 
-  it('fixes multi-module failures sequentially in Focused Module Mode with isolated rollback and final full check', async () => {
+  it.each([false, true])('keeps focused edits with isolated rollback (final full check times out: %s)', async (fullCheckTimesOut) => {
     await mkdir(join(workDir, 'mock'), { recursive: true })
     await writeFile(join(workDir, 'src/a.ts'), 'export const a = 0\n')
     await writeFile(join(workDir, 'src/a.test.ts'), 'import { a } from "./a"\nif (a !== 1) throw new Error("fail a")\n')
@@ -382,6 +414,7 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
         '  }',
         '}',
         'if (fails > 0) { console.error(`Tests  ${fails} failed (${args.length})`); process.exit(1) }',
+        fullCheckTimesOut ? 'if (args.length === 2) await new Promise((resolve) => setTimeout(resolve, 30_000))' : '',
         'console.log(`Test Files  ${args.length} passed (${args.length})`)',
       ].join('\n'),
     )
@@ -413,19 +446,28 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
         }),
       })
 
+    const config = resolveOffloadConfig()
     const run = await runFixLoop({
       input: {
         cwd: workDir,
         commands: ['node mock/vitest.mjs run src/a.test.ts src/b.test.ts'],
         goal: 'Fix both modules',
       },
-      config: resolveOffloadConfig(),
+      config: fullCheckTimesOut ? { ...config, fixLoop: { ...config.fixLoop, checkTimeoutMs: 900 } } : config,
       llmClient: { label: 'mock-flash', complete: llmComplete },
     })
 
-    expect(run.state.allPassed).toBe(true)
+    expect(run.state.allPassed).toBe(!fullCheckTimesOut)
     expect(run.state.llmCalls).toBe(3)
-    expect(run.state.attempts.map((a) => a.status)).toEqual(['progressed', 'rolled-back', 'resolved'])
+    expect(run.state.attempts.map((a) => a.status)).toEqual([
+      'progressed', 'rolled-back', fullCheckTimesOut ? 'progressed' : 'resolved',
+    ])
+    if (fullCheckTimesOut) {
+      expect(run.state.focusedCheckResults).toHaveLength(2)
+      expect(run.state.report).toContain('Full verification pending')
+      expect(run.state.report).toContain('2 focused checks passed')
+      expect(run.state.report).toContain('TIMEOUT `node mock/vitest.mjs run src/a.test.ts src/b.test.ts`')
+    }
     // Call 1 sees ONLY module a, Call 2 & 3 see ONLY module b
     expect(llmComplete.mock.calls[0]?.[0].prompt).toContain('Focused Module Mode: Fix ONLY the single failing module "src/a.test.ts"')
     expect(llmComplete.mock.calls[0]?.[0].prompt).not.toContain('src/b.ts')

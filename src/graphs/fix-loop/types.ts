@@ -27,6 +27,7 @@ export interface CheckCommandResult {
   readonly signalName: string | null
   readonly durationMs: number
   readonly rawOutput: string
+  readonly outputTruncated?: boolean
   readonly failureScore: number
   readonly summaryLines: readonly string[]
 }
@@ -115,6 +116,11 @@ export interface FixLoopState extends Record<string, unknown> {
   readonly llmCalls: number
   readonly subagentUsage: LlmTokenUsage
   readonly checkResults: readonly CheckCommandResult[]
+  /** Full-suite receipts observed while verifying a round that could not complete. */
+  readonly incompleteChecks?: readonly CheckCommandResult[]
+  /** Single-file checks of retained edits, pending a full-suite check of their combined state. */
+  readonly focusedCheckResults?: readonly CheckCommandResult[]
+  readonly stopReason?: 'budget' | 'incomplete-verification'
   readonly allPassed: boolean
   readonly currentFailureScore: number
   readonly initialFailureScore: number

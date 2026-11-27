@@ -31,10 +31,12 @@ export interface RunFixLoopOptions {
   readonly config: ResolvedOffloadConfig
   readonly llmClient: OffloadLlmClient
   readonly signal?: AbortSignal
+  readonly startedAtMs?: number
 }
 
 /** Run the sequential, cyclic, transactional `offload_fix_loop` StateGraph end-to-end. */
 export async function runFixLoop(options: RunFixLoopOptions): Promise<GraphRunResult<FixLoopState>> {
+  const startedAtMs = options.startedAtMs ?? performance.now()
   const maxIterations = Math.max(
     1,
     Math.min(8, options.input.maxIterations ?? options.config.fixLoop.maxIterations),
@@ -47,7 +49,7 @@ export async function runFixLoop(options: RunFixLoopOptions): Promise<GraphRunRe
 
   const initialState: FixLoopState = {
     input: options.input,
-    startedAtMs: performance.now(),
+    startedAtMs,
     iteration: 0,
     maxIterations,
     fullCycles: 0,
@@ -71,7 +73,7 @@ export async function runFixLoop(options: RunFixLoopOptions): Promise<GraphRunRe
 
   return graph.run(initialState, {
     maxSteps: Math.max(maxIterations * 4 + 4, 64),
-    timeoutMs: options.config.fixLoop.timeoutMs,
+    timeoutMs: Math.max(1, Math.ceil(startedAtMs + options.config.fixLoop.timeoutMs - performance.now())),
     ...(options.signal ? { signal: options.signal } : {}),
   })
 }

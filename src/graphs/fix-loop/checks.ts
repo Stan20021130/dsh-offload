@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { cleanBuildLog } from '../triage/cleaner.js'
 import { parseAndClusterErrors } from '../triage/parsers.js'
 import type { CheckCommandResult } from './types.js'
@@ -7,7 +7,8 @@ const MAX_CAPTURE_BYTES = 1024 * 1024
 const POWERSHELL_SYNTAX_RE = /(?:\$env:|\$LASTEXITCODE|\b(?:Remove-Item|Get-ChildItem|Select-Object|Out-String|Write-Output|Set-Location|Get-Content|ForEach-Object|Where-Object)\b)/i
 const EXPLICIT_FAILURE_RE = /(?:⎯+\s*Failed Tests\s+\d+|Test Files\s+\d+\s+failed\b|Test Suites:\s*\d+\s+failed\b|Tests:\s*\d+\s+failed\b|error TS\d{4}:|error\[E\d{4}\]:|^=+\s*FAILURES\s*=+|^FAILED\s+\S+\.py\b|^FAILED\s+\((?:failures|errors)=\d+|^---\s+FAIL:\s+\S+|\[ERROR\]\s+COMPILATION ERROR|\bBUILD FAILED\b)/m
 
-function killProcessTree(pid: number | undefined): void {
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid
   if (!pid) return
   try {
     if (process.platform === 'win32') {
@@ -15,9 +16,13 @@ function killProcessTree(pid: number | undefined): void {
         stdio: 'ignore',
         windowsHide: true,
       })
+      killer.on('error', () => child.kill())
+      killer.on('exit', (code) => {
+        if (code !== 0) child.kill()
+      })
       killer.unref()
     } else {
-      process.kill(pid, 'SIGTERM')
+      process.kill(-pid, 'SIGKILL')
     }
   } catch {
     // Already exited
@@ -123,6 +128,7 @@ function runSingleCommand(
       : spawn(command, {
           cwd,
           shell: true,
+          detached: process.platform !== 'win32',
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
           env: spawnEnv,
@@ -130,12 +136,14 @@ function runSingleCommand(
 
     const chunks: Buffer[] = []
     let capturedBytes = 0
+    let outputTruncated = false
     let timedOut = false
     let settled = false
 
     const append = (data: Buffer): void => {
-      if (capturedBytes >= MAX_CAPTURE_BYTES) return
       const rem = MAX_CAPTURE_BYTES - capturedBytes
+      if (data.byteLength > rem) outputTruncated = true
+      if (rem === 0) return
       if (data.byteLength <= rem) {
         chunks.push(data)
         capturedBytes += data.byteLength
@@ -148,12 +156,12 @@ function runSingleCommand(
     child.stdout?.on('data', append)
     child.stderr?.on('data', append)
 
-    const onAbort = (): void => killProcessTree(child.pid)
+    const onAbort = (): void => killProcessTree(child)
     signal?.addEventListener('abort', onAbort, { once: true })
 
     const timer = setTimeout(() => {
       timedOut = true
-      killProcessTree(child.pid)
+      killProcessTree(child)
     }, timeoutMs)
     if (typeof timer === 'object' && 'unref' in timer) timer.unref()
 
@@ -168,16 +176,17 @@ function runSingleCommand(
         rawOutput = `${rawOutput}${rawOutput ? '\n' : ''}Spawn error: ${err.message}`
       }
       const swallowed = exitCode === 0 && EXPLICIT_FAILURE_RE.test(rawOutput)
-      const passed = exitCode === 0 && !timedOut && sig === null && !err && !swallowed
+      const passed = exitCode === 0 && !timedOut && !signal?.aborted && sig === null && !err && !swallowed
 
       resolvePromise({
         command,
         passed,
         exitCode,
         timedOut,
-        signalName: sig ? String(sig) : null,
+        signalName: signal?.aborted ? 'ABORTED' : sig,
         durationMs: Math.round(performance.now() - startedAt),
         rawOutput,
+        ...(outputTruncated ? { outputTruncated } : {}),
         failureScore: countFailuresInOutput(rawOutput, passed),
         summaryLines: extractVerificationReceiptLines(rawOutput),
       })
@@ -197,21 +206,36 @@ export async function runChecksSequentially(
   cwd: string,
   checkTimeoutMs: number,
   signal?: AbortSignal,
+  options: {
+    readonly deadlineAtMs?: number
+    readonly cachedFailures?: ReadonlyMap<string, CheckCommandResult>
+  } = {},
 ): Promise<{
   readonly results: readonly CheckCommandResult[]
+  readonly complete: boolean
   readonly allPassed: boolean
   readonly totalFailureScore: number
+  readonly reusedCachedFailures: number
 }> {
   const results: CheckCommandResult[] = []
+  let reusedCachedFailures = 0
   for (const cmd of commands) {
-    if (signal?.aborted) break
-    const res = await runSingleCommand(cmd, cwd, checkTimeoutMs, signal)
-    results.push(res)
+    const remainingMs = (options.deadlineAtMs ?? Infinity) - performance.now()
+    if (signal?.aborted || remainingMs < 1) break
+    const hit = options.cachedFailures?.get(cmd)
+    if (hit && !hit.passed) {
+      results.push(hit)
+      reusedCachedFailures += 1
+    } else {
+      results.push(await runSingleCommand(cmd, cwd, Math.min(checkTimeoutMs, Math.floor(remainingMs)), signal))
+    }
   }
 
-  const allPassed = results.length === commands.length && results.every((r) => r.passed)
+  const complete = !signal?.aborted && results.length === commands.length
+    && results.every((r) => !r.timedOut && r.signalName === null && r.exitCode !== null)
+  const allPassed = complete && results.every((r) => r.passed)
   const totalFailureScore = results.reduce((sum, r) => sum + (r.passed ? 0 : Math.max(1, r.failureScore)), 0)
-  return { results, allPassed, totalFailureScore }
+  return { results, complete, allPassed, totalFailureScore, reusedCachedFailures }
 }
 
 interface DiffOp {

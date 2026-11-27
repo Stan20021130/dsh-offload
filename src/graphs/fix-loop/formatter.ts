@@ -1,4 +1,15 @@
-import type { FixLoopState, FixLoopStats } from './types.js'
+import type { CheckCommandResult, FixLoopState, FixLoopStats } from './types.js'
+
+function appendCheck(lines: string[], command: string, result?: CheckCommandResult): void {
+  if (!result) {
+    lines.push(`- PENDING \`${command}\``)
+    return
+  }
+  const status = result.passed ? 'PASS' : result.timedOut ? 'TIMEOUT' : 'FAIL'
+  const exit = result.exitCode ?? result.signalName ?? 'unavailable'
+  lines.push(`- ${status} \`${command}\` (exit=${exit}, ${(result.durationMs / 1000).toFixed(1)}s)`)
+  for (const summary of result.summaryLines) lines.push(`    ${summary}`)
+}
 
 /**
  * Format a self-contained, DSH-native handoff report that the main agent can trust
@@ -16,7 +27,8 @@ export function formatFixLoopReport(
   const modified = [...state.modifiedFilesMap.values()]
   const observedSet = new Set(state.observedFiles)
   const totalChecks = state.input.commands.length
-  const passedChecks = state.checkResults.filter((r) => r.passed).length
+  const focusedChecks = state.focusedCheckResults ?? []
+  const passedChecks = focusedChecks.length ? 0 : state.checkResults.filter((r) => r.passed).length
 
   const lines: string[] = []
 
@@ -27,23 +39,26 @@ export function formatFixLoopReport(
       `[Offload Fix Loop] RESOLVED — All verification checks passed (${passedChecks}/${totalChecks} checks, ${state.iteration} iteration${state.iteration === 1 ? '' : 's'}, ${(durationMs / 1000).toFixed(1)}s)`,
     )
   } else {
-    lines.push(
-      `[Offload Fix Loop] PARTIAL / UNRESOLVED — ${passedChecks}/${totalChecks} checks passed after ${state.iteration} iteration(s) (failure score: ${state.initialFailureScore} -> ${state.currentFailureScore})`,
-    )
+    const status = focusedChecks.length
+      ? `${focusedChecks.length} focused checks passed. Full verification pending.`
+      : `${passedChecks}/${totalChecks} requested checks passed after ${state.iteration} iteration(s).`
+    lines.push(`[Offload Fix Loop] PARTIAL / UNRESOLVED — ${status}`)
+    if (state.stopReason === 'budget') lines.push('Stopped at the work deadline to finish the handoff.')
+    if (state.stopReason === 'incomplete-verification') lines.push('Stopped after verification was interrupted.')
   }
 
   lines.push('')
-  lines.push(state.allPassed ? 'Verification Receipt (scope is the commands listed below)' : 'Verification Status')
+  lines.push(state.allPassed ? 'Verification Receipt (scope is the commands listed below)' : 'Requested Verification')
   for (const [index, command] of state.input.commands.entries()) {
-    const r = state.checkResults[index]
-    if (!r) {
-      lines.push(`- PENDING \`${command}\``)
-      continue
-    }
-    const status = r.passed ? 'PASS' : 'FAIL'
-    const exit = r.timedOut ? 'timeout' : (r.exitCode ?? r.signalName ?? 'error')
-    lines.push(`- ${status} \`${command}\` (exit=${exit}, ${(r.durationMs / 1000).toFixed(1)}s)`)
-    for (const sl of r.summaryLines) lines.push(`    ${sl}`)
+    appendCheck(lines, command, focusedChecks.length ? undefined : state.checkResults[index])
+  }
+  if (focusedChecks.length) {
+    lines.push('', 'Focused verification when each retained patch was applied')
+    for (const result of focusedChecks) appendCheck(lines, result.command, result)
+  }
+  if (state.incompleteChecks?.length) {
+    lines.push('', 'Interrupted verification attempt')
+    for (const result of state.incompleteChecks) appendCheck(lines, result.command, result)
   }
 
   if (modified.length > 0) {
@@ -85,9 +100,9 @@ export function formatFixLoopReport(
   }
 
   if (!state.allPassed) {
-    if (state.failingAssertions.length > 0) {
+    if (state.failingAssertions.length > 0 && focusedChecks.length === 0) {
       lines.push('')
-      lines.push('Remaining Failures:')
+      lines.push('Diagnostics from the last localization:')
       for (const [idx, a] of state.failingAssertions.slice(0, 8).entries()) {
         const loc = a.file ? `${a.file}${a.line ? `:${a.line}` : ''} — ` : ''
         lines.push(`${idx + 1}. ${loc}${a.message.slice(0, 220)}`)

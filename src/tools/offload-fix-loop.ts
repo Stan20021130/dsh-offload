@@ -99,6 +99,7 @@ export function createOffloadFixLoopTool(
     isConcurrencySafe: () => false,
     timeoutMs: config.fixLoop.timeoutMs,
     async execute(args, exec) {
+      const startedAtMs = performance.now()
       const commands = (args.commands ?? []).map((c) => c.trim()).filter((c) => c.length > 0)
       if (commands.length === 0) {
         throw new ToolArgsError(['`commands` must include at least one non-empty verification command'])
@@ -153,6 +154,7 @@ export function createOffloadFixLoopTool(
         config,
         llmClient,
         signal: exec.signal,
+        startedAtMs,
       })
 
       const stats = run.state.stats

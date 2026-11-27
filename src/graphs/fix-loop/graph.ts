@@ -5,509 +5,305 @@ import type { OffloadLlmClient } from '../../llm/client.js'
 import { buildUnifiedDiffsForFiles, runChecksSequentially } from './checks.js'
 import { formatFixLoopReport } from './formatter.js'
 import { localizeFailures } from './localize.js'
-import { applyProposedEdits, generateFixPatch, restoreSnapshots } from './patch.js'
-import type { AppliedFileRecord, CheckCommandResult, FixLoopAttempt, FixLoopState, FocusedModuleTask } from './types.js'
+import { applyProposedEdits, generateFixPatch, restoreSnapshots, type ApplyEditsOutcome } from './patch.js'
+import type { AppliedFileRecord, CheckCommandResult, FixLoopAttempt, FixLoopState } from './types.js'
 
 const MAX_FOCUSED_MODULE_ATTEMPTS = 2
 const MAX_FOCUSED_QUEUE_LLM_CALLS = 14
 const FOCUSED_LLM_TIMEOUT_MS = 40_000
+const FINALIZATION_RESERVE_MS = 15_000
+const DEFAULT_CHECK_ESTIMATE_MS = 5_000
 
 export interface FixLoopGraphDeps {
   readonly config: ResolvedOffloadConfig
   readonly llmClient: OffloadLlmClient
 }
 
-/**
- * Strictly sequential, cyclic, transactional Diagnose-Patch-Verify StateGraph (ZERO concurrency):
- *   1. `run_initial_checks`  Run verification commands sequentially; short-circuit if already green.
- *   2. `localize`            Parse failures; for multi-module suites, queue 1 module at a time (`focusedQueue`).
- *   3. `generate_patch`      Single focused Flash(low) call on an O(1) clean window -> exact JSON edits.
- *   4. `apply_and_verify`    Snapshot -> apply unique edits -> fast targeted check (or full checks) -> keep or isolated rollback!
- *   5. Conditional loop      Advance module queue / retry -> run 1 final full-suite check -> `finalize`.
- *   6. `finalize`            Sync DSH `fs/observed`, compute exact unified diff, emit verification receipt.
- */
+type CheckRun = Awaited<ReturnType<typeof runChecksSequentially>>
+
+function verificationImproved(run: CheckRun, state: Readonly<FixLoopState>): boolean {
+  if (run.allPassed) return true
+  return run.complete && run.results.length === state.checkResults.length
+    && run.totalFailureScore < state.currentFailureScore
+    && run.results.every((result, index) => {
+      const before = state.checkResults[index]
+      return before?.command === result.command
+        && (result.passed || (!before.passed && !before.outputTruncated && !result.outputTruncated))
+    })
+}
+
+function keepEdits(state: Readonly<FixLoopState>, applied: ApplyEditsOutcome) {
+  const initialSnapshots = new Map(state.initialSnapshots)
+  const modifiedFilesMap = new Map<string, AppliedFileRecord>(state.modifiedFilesMap)
+  for (const file of applied.touchedFiles) {
+    const previous = modifiedFilesMap.get(file.resolvedPath)
+    if (!initialSnapshots.has(file.resolvedPath)) {
+      initialSnapshots.set(file.resolvedPath, applied.roundSnapshots.get(file.resolvedPath)!)
+    }
+    modifiedFilesMap.set(file.resolvedPath, {
+      ...file,
+      editsApplied: (previous?.editsApplied ?? 0) + file.editsApplied,
+      reasons: [...new Set([...(previous?.reasons ?? []), ...file.reasons])],
+    })
+  }
+  return { initialSnapshots, modifiedFilesMap }
+}
+
+function finishAttempt(
+  state: Readonly<FixLoopState>,
+  attempt: FixLoopAttempt,
+  additional: Partial<FixLoopState> = {},
+): Partial<FixLoopState> {
+  let focusedQueue = state.focusedQueue
+  if (state.activeModule) {
+    const attempts = state.activeModule.attempts + 1
+    const rest = state.focusedQueue.slice(1)
+    focusedQueue = attempt.status === 'progressed' || attempts >= MAX_FOCUSED_MODULE_ATTEMPTS
+      ? rest
+      : [{ ...state.activeModule, attempts }, ...rest]
+  }
+  const focusedChecks = additional.focusedCheckResults ?? state.focusedCheckResults
+  const closedCycle = !state.activeModule || (focusedQueue.length === 0 && !focusedChecks?.length)
+  return {
+    proposal: undefined,
+    focusedQueue,
+    activeModule: undefined,
+    fullCycles: state.fullCycles + (closedCycle ? 1 : 0),
+    attempts: [...state.attempts, attempt],
+    ...additional,
+  }
+}
+
+/** Run diagnosis, edits, and verification in order, keeping only verified transactions. */
 export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoopState> {
+  const config = deps.config.fixLoop
+  const finalizeReserveMs = Math.min(FINALIZATION_RESERVE_MS, Math.floor(config.timeoutMs / 4))
+  const workDeadline = (state: Readonly<FixLoopState>) => state.startedAtMs + config.timeoutMs - finalizeReserveMs
+  const workRemaining = (state: Readonly<FixLoopState>) => Math.floor(workDeadline(state) - performance.now())
+  const runChecks = (
+    state: Readonly<FixLoopState>,
+    signal: AbortSignal,
+    commands = state.input.commands,
+    cachedFailures?: ReadonlyMap<string, CheckCommandResult>,
+  ) => runChecksSequentially(commands, state.input.cwd, config.checkTimeoutMs, signal, {
+    deadlineAtMs: workDeadline(state),
+    cachedFailures,
+  })
+  const incompleteReason = (state: Readonly<FixLoopState>) =>
+    workRemaining(state) < 1 ? 'budget' as const : 'incomplete-verification' as const
+
+  const afterAttempt = (state: Readonly<FixLoopState>) => {
+    if (state.allPassed || state.stopReason || workRemaining(state) < 1) return 'finalize'
+    if (!state.focusedQueue.length && state.focusedCheckResults?.length) return 'verify_focused'
+    if (state.llmCalls >= Math.max(state.maxIterations, MAX_FOCUSED_QUEUE_LLM_CALLS)
+      || (!state.focusedQueue.length && state.fullCycles >= state.maxIterations)) return 'finalize'
+
+    const last = state.attempts.at(-1)
+    const previous = state.attempts.at(-2)
+    if (last && last.status === previous?.status
+      && (last.status === 'llm-error'
+        || (!state.focusedQueue.length && (last.status === 'patch-error' || last.status === 'rolled-back')))) {
+      return 'finalize'
+    }
+    return 'localize'
+  }
+
   return new StateGraph<FixLoopState>()
     .addNode('run_initial_checks', async (state, ctx) => {
-      const cached = state.input.initialCachedChecks
-      const results: CheckCommandResult[] = []
-      let reusedCount = 0
-
-      // Reuse freshly observed failing checks from the parent session (0ms); run any uncached command live!
-      for (const cmd of state.input.commands) {
-        const hit = cached?.get(cmd)
-        if (hit && !hit.passed) {
-          results.push(hit)
-          reusedCount += 1
-        } else {
-          const single = await runChecksSequentially([cmd], state.input.cwd, deps.config.fixLoop.checkTimeoutMs, ctx.signal)
-          if (single.results[0]) results.push(single.results[0])
-        }
-      }
-
-      const allPassed = results.length === state.input.commands.length && results.every((r) => r.passed)
-      const totalFailureScore = results.reduce((sum, r) => sum + (r.passed ? 0 : Math.max(1, r.failureScore)), 0)
-
+      const run = await runChecks(state, ctx.signal, state.input.commands, state.input.initialCachedChecks)
       ctx.record({
-        allPassed,
-        failureScore: totalFailureScore,
-        reusedCachedFailures: reusedCount,
+        allPassed: run.allPassed,
+        failureScore: run.totalFailureScore,
+        reusedCachedFailures: run.reusedCachedFailures,
       })
       return {
-        checkResults: results,
-        allPassed,
-        initialFailureScore: totalFailureScore,
-        currentFailureScore: totalFailureScore,
+        checkResults: run.results,
+        allPassed: run.allPassed,
+        initialFailureScore: run.totalFailureScore,
+        currentFailureScore: run.totalFailureScore,
+        ...(run.complete ? {} : { stopReason: incompleteReason(state) }),
       }
     })
     .addNode('localize', async (state, ctx) => {
-      // Focused Sequential Mode: pull the next queued module without re-parsing the whole repo
-      if (state.focusedQueue.length > 0) {
-        const head = state.focusedQueue[0]!
-        ctx.record({
-          mode: 'focused',
-          module: head.id,
-          queueRemaining: state.focusedQueue.length,
-          implFiles: head.implFiles.map((f) => f.file),
+      let focusedQueue = state.focusedQueue
+      let localized: Awaited<ReturnType<typeof localizeFailures>> | undefined
+      if (focusedQueue.length === 0) {
+        const remainingMs = workRemaining(state)
+        if (remainingMs < 1) return { stopReason: 'budget' }
+        localized = await localizeFailures({
+          cwd: state.input.cwd,
+          checkResults: state.checkResults,
+          targetFiles: state.input.targetFiles,
+          signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(remainingMs)]),
         })
-        return {
-          activeModule: head,
-          failingAssertions: head.failingAssertions,
-          implFiles: head.implFiles,
-          testContextFiles: head.testContextFiles,
-        }
+        if (state.attempts.length === 0) focusedQueue = localized.focusedModules
       }
 
-      const localized = await localizeFailures({
-        cwd: state.input.cwd,
-        checkResults: state.checkResults,
-        targetFiles: state.input.targetFiles,
-        signal: ctx.signal,
-      })
-
-      if (state.attempts.length === 0 && localized.focusedModules.length >= 2) {
-        const head = localized.focusedModules[0]!
-        ctx.record({
-          mode: 'focused-init',
-          queuedModules: localized.focusedModules.map((m) => m.id),
-          module: head.id,
-        })
-        return {
-          focusedQueue: localized.focusedModules,
-          activeModule: head,
-          failingAssertions: head.failingAssertions,
-          implFiles: head.implFiles,
-          testContextFiles: head.testContextFiles,
-        }
-      }
-
+      const active = focusedQueue[0]
+      const implFiles = active?.implFiles ?? localized?.implFiles ?? []
       ctx.record({
-        mode: 'classic',
-        assertions: localized.failingAssertions.length,
-        implFiles: localized.implFiles.map((f) => f.file),
-        testFiles: localized.testContextFiles.map((f) => f.file),
+        mode: active ? 'focused' : 'classic',
+        ...(active ? { module: active.id, queueRemaining: focusedQueue.length } : {}),
+        implFiles: implFiles.map((file) => file.file),
+        implChars: implFiles.reduce((size, file) => size + file.content.length, 0),
       })
       return {
-        focusedQueue: [],
-        activeModule: undefined,
-        failingAssertions: localized.failingAssertions,
-        implFiles: localized.implFiles,
-        testContextFiles: localized.testContextFiles,
+        focusedQueue,
+        activeModule: active,
+        failingAssertions: active?.failingAssertions ?? localized?.failingAssertions ?? [],
+        implFiles,
+        testContextFiles: active?.testContextFiles ?? localized?.testContextFiles ?? [],
       }
     })
     .addNode('generate_patch', async (state, ctx) => {
-      const nextIteration = state.iteration + 1
-      const nextLlmCalls = state.llmCalls + 1
+      const active = state.activeModule
+      const estimate = (result?: CheckCommandResult) =>
+        Math.min(config.checkTimeoutMs, result?.durationMs || DEFAULT_CHECK_ESTIMATE_MS)
+      const verifyReserveMs = active
+        ? estimate(state.focusedCheckResults?.at(-1))
+        : state.checkResults.reduce((sum, result) => sum + estimate(result), 0)
+      const capMs = active ? Math.min(FOCUSED_LLM_TIMEOUT_MS, config.llmTimeoutMs) : config.llmTimeoutMs
+      const timeoutMs = Math.min(capMs, workRemaining(state) - verifyReserveMs)
+      if (timeoutMs < 1) return { stopReason: 'budget', proposal: undefined }
 
-      const remainingMs = deps.config.fixLoop.timeoutMs - (performance.now() - state.startedAtMs)
-      const capMs = state.activeModule
-        ? Math.min(FOCUSED_LLM_TIMEOUT_MS, deps.config.fixLoop.llmTimeoutMs)
-        : deps.config.fixLoop.llmTimeoutMs
-      const effectiveLlmTimeoutMs = Math.min(
-        capMs,
-        Math.max(10_000, Math.round(remainingMs - 15_000)),
-      )
-
+      const iteration = state.iteration + 1
+      const llmCalls = state.llmCalls + 1
       try {
         const proposal = await generateFixPatch(
-          { ...state, iteration: nextIteration },
+          { ...state, iteration },
           deps.llmClient,
-          {
-            timeoutMs: effectiveLlmTimeoutMs,
-            signal: ctx.signal,
-          },
+          { timeoutMs, signal: ctx.signal },
         )
-        const u = proposal.usage
-        const nextUsage = u
+        const usage = proposal.usage
+        const subagentUsage = usage
           ? {
-              inputTokens: state.subagentUsage.inputTokens + u.inputTokens,
-              cacheReadTokens: state.subagentUsage.cacheReadTokens + u.cacheReadTokens,
-              outputTokens: state.subagentUsage.outputTokens + u.outputTokens,
-              reasoningTokens: state.subagentUsage.reasoningTokens + u.reasoningTokens,
+              inputTokens: state.subagentUsage.inputTokens + usage.inputTokens,
+              cacheReadTokens: state.subagentUsage.cacheReadTokens + usage.cacheReadTokens,
+              outputTokens: state.subagentUsage.outputTokens + usage.outputTokens,
+              reasoningTokens: state.subagentUsage.reasoningTokens + usage.reasoningTokens,
             }
           : state.subagentUsage
-        ctx.record({
-          iteration: nextIteration,
-          editsProposed: proposal.edits.length,
-          model: proposal.modelLabel,
-          ...(state.activeModule ? { module: state.activeModule.id } : {}),
-        })
-        return {
-          iteration: nextIteration,
-          llmCalls: nextLlmCalls,
-          subagentUsage: nextUsage,
-          proposal,
-        }
+        ctx.record({ iteration, editsProposed: proposal.edits.length, model: proposal.modelLabel, timeoutMs })
+        return { iteration, llmCalls, subagentUsage, proposal }
       } catch (error: unknown) {
+        ctx.signal.throwIfAborted()
         const reason = error instanceof Error ? error.message : String(error)
-        const attempt: FixLoopAttempt = {
-          iteration: nextIteration,
+        const score = active?.failureScore ?? state.currentFailureScore
+        ctx.record({ iteration, error: reason, timeoutMs })
+        return finishAttempt(state, {
+          iteration,
           status: 'llm-error',
           analysis: 'Patch generation call failed.',
           editedFiles: [],
-          errorsBefore: state.activeModule?.failureScore ?? state.currentFailureScore,
-          errorsAfter: state.activeModule?.failureScore ?? state.currentFailureScore,
-          note: state.activeModule ? `[${state.activeModule.id}] ${reason}` : reason,
-        }
-        ctx.record({ iteration: nextIteration, error: reason })
-
-        let nextQueue = state.focusedQueue
-        let nextActive = state.activeModule
-        const nextFullCycles = state.focusedQueue.length === 0 ? state.fullCycles + 1 : state.fullCycles
-        if (state.activeModule && state.focusedQueue.length > 0) {
-          const nextAttempts = state.activeModule.attempts + 1
-          if (nextAttempts >= MAX_FOCUSED_MODULE_ATTEMPTS) {
-            nextQueue = state.focusedQueue.slice(1)
-            nextActive = undefined
-          } else {
-            const updated: FocusedModuleTask = { ...state.activeModule, attempts: nextAttempts }
-            nextQueue = [updated, ...state.focusedQueue.slice(1)]
-            nextActive = updated
-          }
-        }
-
-        return {
-          iteration: nextIteration,
-          llmCalls: nextLlmCalls,
-          fullCycles: nextFullCycles,
-          proposal: undefined,
-          focusedQueue: nextQueue,
-          activeModule: nextActive,
-          attempts: [...state.attempts, attempt],
-        }
+          errorsBefore: score,
+          errorsAfter: score,
+          note: active ? `[${active.id}] ${reason}` : reason,
+        }, { iteration, llmCalls })
       }
     })
     .addNode('apply_and_verify', async (state, ctx) => {
       const proposal = state.proposal
-      if (!proposal) {
-        return {}
-      }
+      if (!proposal) return {}
+      if (workRemaining(state) < 1) return { stopReason: 'budget', proposal: undefined }
 
+      const active = state.activeModule
+      const scoreBefore = active?.failureScore ?? state.currentFailureScore
       const applied = await applyProposedEdits({
         cwd: state.input.cwd,
         edits: proposal.edits,
         allowEditTests: state.input.allowEditTests ?? false,
         signal: ctx.signal,
       })
-
-      // Record first-touch initial snapshots across the whole run (for clean rollback if zero net progress)
-      const nextInitialSnapshots = new Map(state.initialSnapshots)
-      for (const [absPath, raw] of applied.roundSnapshots) {
-        if (!nextInitialSnapshots.has(absPath)) {
-          nextInitialSnapshots.set(absPath, raw)
-        }
-      }
-
-      const mergeModifiedFiles = (
-        base: ReadonlyMap<string, AppliedFileRecord>,
-        touched: typeof applied.touchedFiles,
-      ): Map<string, AppliedFileRecord> => {
-        const nextModified = new Map(base)
-        for (const f of touched) {
-          const prev = nextModified.get(f.resolvedPath)
-          const mergedReasons = prev
-            ? [...new Set([...prev.reasons, ...f.reasons])]
-            : [...f.reasons]
-          nextModified.set(f.resolvedPath, {
-            file: f.file,
-            resolvedPath: f.resolvedPath,
-            editsApplied: (prev?.editsApplied ?? 0) + f.editsApplied,
-            reasons: mergedReasons,
-          })
-        }
-        return nextModified
-      }
-
-      // === Branch A: Focused Sequential Module Mode (2..3 modules) ===
-      const active = state.activeModule
-      if (active?.fastCheckCommand) {
-        const runFullSweepEndIfEmpty = async (
-          nextQueue: readonly FocusedModuleTask[],
-          nextModified: ReadonlyMap<string, AppliedFileRecord>,
-          baseAttempt: FixLoopAttempt,
-        ) => {
-          if (nextQueue.length === 0 && nextModified.size > 0) {
-            const fullRun = await runChecksSequentially(
-              state.input.commands,
-              state.input.cwd,
-              deps.config.fixLoop.checkTimeoutMs,
-              ctx.signal,
-            )
-            const finalStatus = fullRun.allPassed ? 'resolved' : baseAttempt.status
-            const finalAttempt: FixLoopAttempt = { ...baseAttempt, status: finalStatus }
-            return {
-              proposal: undefined,
-              focusedQueue: [] as const,
-              activeModule: undefined,
-              fullCycles: state.fullCycles + 1,
-              checkResults: fullRun.results,
-              allPassed: fullRun.allPassed,
-              currentFailureScore: fullRun.totalFailureScore,
-              initialSnapshots: nextInitialSnapshots,
-              modifiedFilesMap: nextModified,
-              attempts: [...state.attempts, finalAttempt],
-            }
-          }
-          return {
-            proposal: undefined,
-            focusedQueue: nextQueue,
-            activeModule: undefined,
-            ...(nextQueue.length === 0 ? { fullCycles: state.fullCycles + 1 } : {}),
-            initialSnapshots: nextInitialSnapshots,
-            modifiedFilesMap: nextModified,
-            attempts: [...state.attempts, baseAttempt],
-          }
-        }
-
-        if (applied.appliedCount === 0) {
-          const note = applied.rejections.length > 0
-            ? applied.rejections.slice(0, 3).join('; ')
-            : 'LLM proposed 0 applicable edits'
-          const attempt: FixLoopAttempt = {
-            iteration: state.iteration,
-            status: 'patch-error',
-            analysis: proposal.analysis,
-            editedFiles: [],
-            errorsBefore: active.failureScore,
-            errorsAfter: active.failureScore,
-            note: `[${active.id}] ${note}`,
-          }
-          const nextAttemptsCount = active.attempts + 1
-          if (nextAttemptsCount >= MAX_FOCUSED_MODULE_ATTEMPTS) {
-            const nextQueue = state.focusedQueue.slice(1)
-            ctx.record({ mode: 'focused', module: active.id, status: 'patch-error-skipped', note })
-            return runFullSweepEndIfEmpty(nextQueue, state.modifiedFilesMap, attempt)
-          }
-          const updated: FocusedModuleTask = { ...active, attempts: nextAttemptsCount }
-          ctx.record({ mode: 'focused', module: active.id, status: 'patch-error-retry', note })
-          return {
-            proposal: undefined,
-            focusedQueue: [updated, ...state.focusedQueue.slice(1)],
-            activeModule: updated,
-            initialSnapshots: nextInitialSnapshots,
-            attempts: [...state.attempts, attempt],
-          }
-        }
-
-        const touchedNames = applied.touchedFiles.map((f) => f.file)
-
-        // Verify ONLY this single module's test file first! (2..3 module fast-verify path)
-        const fastRun = await runChecksSequentially(
-          [active.fastCheckCommand],
-          state.input.cwd,
-          deps.config.fixLoop.checkTimeoutMs,
-          ctx.signal,
-        )
-
-        if (fastRun.allPassed) {
-          const nextModified = mergeModifiedFiles(state.modifiedFilesMap, applied.touchedFiles)
-          const nextQueue = state.focusedQueue.slice(1)
-          const attempt: FixLoopAttempt = {
-            iteration: state.iteration,
-            status: 'progressed',
-            analysis: proposal.analysis,
-            editedFiles: touchedNames,
-            errorsBefore: active.failureScore,
-            errorsAfter: 0,
-            note: `module=${active.id} passed fast check (${nextQueue.length} left)`,
-          }
-          ctx.record({
-            mode: 'focused',
-            module: active.id,
-            status: 'module-passed',
-            queueRemaining: nextQueue.length,
-            touchedFiles: touchedNames,
-          })
-          return runFullSweepEndIfEmpty(nextQueue, nextModified, attempt)
-        }
-
-        const fastScore = fastRun.totalFailureScore
-        const nextAttemptsCount = active.attempts + 1
-        if (fastScore < active.failureScore && nextAttemptsCount < MAX_FOCUSED_MODULE_ATTEMPTS) {
-          // Strict partial progress on this module -> keep edits & refresh only this module's failing context
-          const nextModified = mergeModifiedFiles(state.modifiedFilesMap, applied.touchedFiles)
-          const refreshed = await localizeFailures({
-            cwd: state.input.cwd,
-            checkResults: fastRun.results,
-            targetFiles: touchedNames,
-            signal: ctx.signal,
-          })
-          const updated: FocusedModuleTask = {
-            ...active,
-            failingAssertions: refreshed.failingAssertions.length > 0 ? refreshed.failingAssertions : active.failingAssertions,
-            implFiles: refreshed.implFiles.length > 0 ? refreshed.implFiles : active.implFiles,
-            testContextFiles: refreshed.testContextFiles.length > 0 ? refreshed.testContextFiles : active.testContextFiles,
-            failureScore: fastScore,
-            attempts: nextAttemptsCount,
-          }
-          const attempt: FixLoopAttempt = {
-            iteration: state.iteration,
-            status: 'progressed',
-            analysis: proposal.analysis,
-            editedFiles: touchedNames,
-            errorsBefore: active.failureScore,
-            errorsAfter: fastScore,
-            note: `module=${active.id} partial progress (${active.failureScore} -> ${fastScore})`,
-          }
-          ctx.record({ mode: 'focused', module: active.id, status: 'module-progressed', errorsBefore: active.failureScore, errorsAfter: fastScore })
-          return {
-            proposal: undefined,
-            focusedQueue: [updated, ...state.focusedQueue.slice(1)],
-            activeModule: updated,
-            initialSnapshots: nextInitialSnapshots,
-            modifiedFilesMap: nextModified,
-            attempts: [...state.attempts, attempt],
-          }
-        }
-
-        // Isolated rollback of ONLY this module's edits (prior locked-in modules remain untouched!)
-        await restoreSnapshots(applied.roundSnapshots)
-        const fastPreview = fastRun.results[0]?.summaryLines[0] ?? `exit=${fastRun.results[0]?.exitCode ?? 'err'}`
-        const attempt: FixLoopAttempt = {
-          iteration: state.iteration,
-          status: 'rolled-back',
-          analysis: proposal.analysis,
-          editedFiles: touchedNames,
-          errorsBefore: active.failureScore,
-          errorsAfter: fastScore,
-          note: `Rolled back edits to [${touchedNames.join(', ')}] on module=${active.id} (${active.failureScore} -> ${fastScore}: ${fastPreview}).`,
-        }
-        ctx.record({ mode: 'focused', module: active.id, status: 'rolled-back', errorsBefore: active.failureScore, errorsAfter: fastScore })
-
-        if (nextAttemptsCount < MAX_FOCUSED_MODULE_ATTEMPTS) {
-          const updated: FocusedModuleTask = { ...active, attempts: nextAttemptsCount }
-          return {
-            proposal: undefined,
-            focusedQueue: [updated, ...state.focusedQueue.slice(1)],
-            activeModule: updated,
-            initialSnapshots: nextInitialSnapshots,
-            attempts: [...state.attempts, attempt],
-          }
-        }
-
-        const nextQueue = state.focusedQueue.slice(1)
-        return runFullSweepEndIfEmpty(nextQueue, state.modifiedFilesMap, attempt)
-      }
-
-      // === Branch B: Classic Whole-Suite Sequential Mode ===
-      if (applied.appliedCount === 0) {
-        const note = applied.rejections.length > 0
-          ? applied.rejections.slice(0, 3).join('; ')
-          : 'LLM proposed 0 applicable edits'
-        const attempt: FixLoopAttempt = {
-          iteration: state.iteration,
-          status: 'patch-error',
-          analysis: proposal.analysis,
-          editedFiles: [],
-          errorsBefore: state.currentFailureScore,
-          errorsAfter: state.currentFailureScore,
-          note,
-        }
-        ctx.record({ appliedCount: 0, note })
-        return {
-          proposal: undefined,
-          fullCycles: state.fullCycles + 1,
-          initialSnapshots: nextInitialSnapshots,
-          attempts: [...state.attempts, attempt],
-        }
-      }
-
-      // Sequentially re-run all verification checks
-      const verifyRun = await runChecksSequentially(
-        state.input.commands,
-        state.input.cwd,
-        deps.config.fixLoop.checkTimeoutMs,
-        ctx.signal,
-      )
-
-      const prevScore = state.currentFailureScore
-      const newScore = verifyRun.totalFailureScore
-      const touchedNames = applied.touchedFiles.map((f) => f.file)
-
-      // Strictly keep edits only when ALL passed OR failure count strictly dropped!
-      if (verifyRun.allPassed || newScore < prevScore) {
-        const nextModified = mergeModifiedFiles(state.modifiedFilesMap, applied.touchedFiles)
-
-        const attempt: FixLoopAttempt = {
-          iteration: state.iteration,
-          status: verifyRun.allPassed ? 'resolved' : 'progressed',
-          analysis: proposal.analysis,
-          editedFiles: touchedNames,
-          errorsBefore: prevScore,
-          errorsAfter: newScore,
-          ...(applied.rejections.length > 0 ? { note: `skipped edits: ${applied.rejections.slice(0, 2).join('; ')}` } : {}),
-        }
-        ctx.record({
-          status: attempt.status,
-          errorsBefore: prevScore,
-          errorsAfter: newScore,
-          touchedFiles: touchedNames,
-        })
-        return {
-          proposal: undefined,
-          fullCycles: state.fullCycles + 1,
-          checkResults: verifyRun.results,
-          allPassed: verifyRun.allPassed,
-          currentFailureScore: newScore,
-          initialSnapshots: nextInitialSnapshots,
-          modifiedFilesMap: nextModified,
-          attempts: [...state.attempts, attempt],
-        }
-      }
-
-      // Regression or zero progress -> transactional rollback of this round's edits!
-      await restoreSnapshots(applied.roundSnapshots)
-      const regressionPreview = verifyRun.results
-        .filter((r) => !r.passed)
-        .map((r) => r.summaryLines[0] ?? `exit=${r.exitCode}`)
-        .join(' | ')
-
-      const attempt: FixLoopAttempt = {
+      const editedFiles = applied.touchedFiles.map((file) => file.file)
+      const attempt = (
+        status: FixLoopAttempt['status'],
+        errorsAfter: number,
+        note?: string,
+      ): FixLoopAttempt => ({
         iteration: state.iteration,
-        status: 'rolled-back',
+        status,
         analysis: proposal.analysis,
-        editedFiles: touchedNames,
-        errorsBefore: prevScore,
-        errorsAfter: newScore,
-        note: `Rolled back edits to [${touchedNames.join(', ')}] because failures did not decrease (${prevScore} -> ${newScore}${regressionPreview ? `: ${regressionPreview}` : ''}).`,
+        editedFiles,
+        errorsBefore: scoreBefore,
+        errorsAfter,
+        note: active && note ? `[${active.id}] ${note}` : note,
+      })
+      if (applied.appliedCount === 0) {
+        const note = applied.rejections.slice(0, 3).join(' / ') || 'LLM proposed no applicable edits.'
+        ctx.record({ status: 'patch-error', note })
+        return finishAttempt(state, attempt('patch-error', scoreBefore, note))
       }
-      ctx.record({ status: 'rolled-back', errorsBefore: prevScore, errorsAfter: newScore })
+
+      let keep = false
+      try {
+        const fastCommand = active?.fastCheckCommand
+        const run = await runChecks(state, ctx.signal, fastCommand ? [fastCommand] : state.input.commands)
+        ctx.signal.throwIfAborted()
+        if (!run.complete) {
+          ctx.record({ status: 'verification-incomplete', touchedFiles: editedFiles })
+          return finishAttempt(state, attempt('rolled-back', scoreBefore, 'Verification was interrupted.'), {
+            stopReason: incompleteReason(state),
+            incompleteChecks: run.results,
+          })
+        }
+
+        // The initial focused score is a count of parsed excerpts, so only a live pass verifies a focused edit.
+        const verified = fastCommand ? run.allPassed : verificationImproved(run, state)
+        const status = verified ? (!fastCommand && run.allPassed ? 'resolved' : 'progressed') : 'rolled-back'
+        ctx.record({ status, checks: run.results.map((r) => r.durationMs), touchedFiles: editedFiles })
+        if (!verified) {
+          const note = run.results.filter((r) => !r.passed).slice(0, 2)
+            .map((r) => r.summaryLines[0] ?? `exit=${r.exitCode}`).join(' / ')
+          return finishAttempt(state, attempt(status, run.totalFailureScore, note))
+        }
+
+        const accepted = finishAttempt(state, attempt(status, run.totalFailureScore), {
+          ...keepEdits(state, applied),
+          ...(fastCommand
+            ? { focusedCheckResults: [...(state.focusedCheckResults ?? []), ...run.results] }
+            : { checkResults: run.results, allPassed: run.allPassed, currentFailureScore: run.totalFailureScore }),
+        })
+        keep = true
+        return accepted
+      } finally {
+        if (!keep) await restoreSnapshots(applied.roundSnapshots)
+      }
+    })
+    .addNode('verify_focused', async (state, ctx) => {
+      const run = await runChecks(state, ctx.signal)
+      ctx.signal.throwIfAborted()
+      ctx.record({ allPassed: run.allPassed, complete: run.complete, checks: run.results.map((r) => r.durationMs) })
+      const fullCycles = state.fullCycles + 1
+      if (!run.complete) {
+        return { fullCycles, stopReason: incompleteReason(state), incompleteChecks: run.results }
+      }
+      if (!verificationImproved(run, state)) {
+        await restoreSnapshots(state.initialSnapshots)
+        return {
+          fullCycles,
+          focusedCheckResults: [],
+          initialSnapshots: new Map(),
+          modifiedFilesMap: new Map(),
+        }
+      }
+
+      const attempts = [...state.attempts]
+      const last = attempts.at(-1)
+      if (run.allPassed && last?.status === 'progressed') {
+        attempts[attempts.length - 1] = { ...last, status: 'resolved' }
+      }
       return {
-        proposal: undefined,
-        fullCycles: state.fullCycles + 1,
-        initialSnapshots: nextInitialSnapshots,
-        attempts: [...state.attempts, attempt],
+        fullCycles,
+        checkResults: run.results,
+        allPassed: run.allPassed,
+        currentFailureScore: run.totalFailureScore,
+        focusedCheckResults: [],
+        attempts,
       }
     })
     .addNode('finalize', async (state, ctx) => {
-      let modifiedMap = state.modifiedFilesMap
-      // If unresolved AND no net progress at all, ensure workspace is completely spotless
-      if (!state.allPassed && state.currentFailureScore >= state.initialFailureScore && state.initialSnapshots.size > 0) {
-        await restoreSnapshots(state.initialSnapshots)
-        modifiedMap = new Map()
-      }
-
-      const modifiedList = [...modifiedMap.values()]
+      const stopReason = state.stopReason ?? (!state.allPassed && workRemaining(state) < 1 ? 'budget' : undefined)
+      const modifiedList = [...state.modifiedFilesMap.values()]
       let unifiedDiff = ''
       let diffError: string | undefined
       try {
@@ -523,83 +319,24 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         diffError = error instanceof Error ? error.message : String(error)
       }
 
-      // Emit official DSH `fs/observed` with post-edit CAS version for every modified file!
       const observedSet = state.input.observeFiles && modifiedList.length > 0
-        ? await state.input.observeFiles(modifiedList.map((m) => m.resolvedPath))
+        ? await state.input.observeFiles(modifiedList.map((file) => file.resolvedPath))
         : new Set<string>()
       const observedFiles = modifiedList
-        .filter((m) => observedSet.has(m.file) || observedSet.has(m.resolvedPath))
-        .map((m) => m.file)
+        .filter((file) => observedSet.has(file.file) || observedSet.has(file.resolvedPath))
+        .map((file) => file.file)
 
-      const finalState: FixLoopState = {
-        ...state,
-        modifiedFilesMap: modifiedMap,
-        observedFiles,
-        unifiedDiff,
-        diffError,
-      }
-      const { report, stats } = formatFixLoopReport(finalState, {
-        showStats: deps.config.showStats,
-      })
-      ctx.record({
-        resolved: stats.resolved,
-        iterations: stats.iterations,
-        modifiedFiles: stats.modifiedFiles,
-        observedFiles: observedFiles.length,
-      })
-      return {
-        modifiedFilesMap: modifiedMap,
-        observedFiles,
-        unifiedDiff,
-        diffError,
-        report,
-        stats,
-      }
+      const handoff = { observedFiles, unifiedDiff, diffError, stopReason }
+      const { report, stats } = formatFixLoopReport({ ...state, ...handoff }, { showStats: deps.config.showStats })
+      ctx.record({ resolved: stats.resolved, modifiedFiles: stats.modifiedFiles, observedFiles: observedFiles.length, stopReason })
+      return { ...handoff, report, stats }
     })
     .setEntryPoint('run_initial_checks')
-    .addConditionalEdge('run_initial_checks', (state) => (state.allPassed ? 'finalize' : 'localize'))
-    .addEdge('localize', 'generate_patch')
-    .addConditionalEdge('generate_patch', (state) => {
-      if (state.proposal) return 'apply_and_verify'
-      const remainingMs = deps.config.fixLoop.timeoutMs - (performance.now() - state.startedAtMs)
-      if (remainingMs < 35_000) return 'finalize'
-      const maxCalls = Math.max(state.maxIterations, MAX_FOCUSED_QUEUE_LLM_CALLS)
-      const cycleExhausted = state.focusedQueue.length === 0 && state.fullCycles >= state.maxIterations
-      // Stop early after 2 consecutive LLM errors or budget exhaustion
-      const recent = state.attempts.slice(-2)
-      const consecutiveLlmErrors = recent.length >= 2 && recent.every((a) => a.status === 'llm-error')
-      if (consecutiveLlmErrors || state.llmCalls >= maxCalls || cycleExhausted) {
-        return 'finalize'
-      }
-      return 'localize'
-    })
-    .addConditionalEdge('apply_and_verify', (state) => {
-      if (state.allPassed) {
-        return 'finalize'
-      }
-      const maxCalls = Math.max(state.maxIterations, MAX_FOCUSED_QUEUE_LLM_CALLS)
-      const cycleExhausted = state.focusedQueue.length === 0 && state.fullCycles >= state.maxIterations
-      if (state.llmCalls >= maxCalls || cycleExhausted) {
-        return 'finalize'
-      }
-      // Reserve >= 35s before starting another LLM round so we ALWAYS exit cleanly via `finalize`
-      // (preserving partial fixes, unified diff, and `fs/observed`) instead of hitting outer tool timeout!
-      const remainingMs = deps.config.fixLoop.timeoutMs - (performance.now() - state.startedAtMs)
-      if (remainingMs < 35_000) {
-        return 'finalize'
-      }
-      // Stop early after 2 consecutive unapplicable patch errors or 2 consecutive rollbacks with zero progress
-      // (in focused queue mode, stuck modules are popped automatically unless the whole queue stalled twice)
-      if (state.focusedQueue.length === 0) {
-        const recent = state.attempts.slice(-2)
-        const stuckPatching = recent.length >= 2 && recent.every((a) => a.status === 'patch-error')
-        const stuckRollingBack = recent.length >= 2 && recent.every((a) => a.status === 'rolled-back')
-        if (stuckPatching || stuckRollingBack) {
-          return 'finalize'
-        }
-      }
-      return 'localize'
-    })
+    .addConditionalEdge('run_initial_checks', (state) => state.allPassed || state.stopReason ? 'finalize' : 'localize')
+    .addConditionalEdge('localize', (state) => state.stopReason || workRemaining(state) < 1 ? 'finalize' : 'generate_patch')
+    .addConditionalEdge('generate_patch', (state) => state.proposal ? 'apply_and_verify' : afterAttempt(state))
+    .addConditionalEdge('apply_and_verify', afterAttempt)
+    .addConditionalEdge('verify_focused', afterAttempt)
     .addEdge('finalize', END)
     .compile()
 }

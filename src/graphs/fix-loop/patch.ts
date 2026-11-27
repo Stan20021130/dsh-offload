@@ -161,6 +161,7 @@ export async function generateFixPatch(
       prompt: buildFixPatchPrompt(state),
       signal: controller.signal,
     })
+    controller.signal.throwIfAborted()
     const proposal = parsePatchJson(response.text, client.label)
     return response.usage ? { ...proposal, usage: response.usage } : proposal
   } finally {
@@ -197,9 +198,8 @@ export async function applyProposedEdits(options: {
 }): Promise<ApplyEditsOutcome> {
   const { cwd, edits, allowEditTests, signal } = options
   const roundSnapshots = new Map<string, string>()
-  const workingContents = new Map<string, { rel: string; text: string; hadCrlf: boolean; count: number; reasons: string[] }>()
+  const workingContents = new Map<string, { rel: string; original: string; text: string; hadCrlf: boolean; count: number; reasons: string[] }>()
   const rejections: string[] = []
-  let appliedCount = 0
 
   for (const edit of edits) {
     if (signal?.aborted) break
@@ -224,9 +224,9 @@ export async function applyProposedEdits(options: {
         rejections.push(`cannot read "${rel}"`)
         continue
       }
-      roundSnapshots.set(absPath, raw)
       entry = {
         rel,
+        original: raw,
         text: raw.replace(/\r\n/g, '\n'),
         hadCrlf: raw.includes('\r\n'),
         count: 0,
@@ -259,7 +259,6 @@ export async function applyProposedEdits(options: {
       : entry.text.slice(0, firstIdx) + newNorm + entry.text.slice(firstIdx + oldNorm.length)
     entry.count += 1
     if (edit.reason) entry.reasons.push(edit.reason)
-    appliedCount += 1
   }
 
   // Write modified files back preserving original line endings
@@ -270,28 +269,39 @@ export async function applyProposedEdits(options: {
     readonly reasons: readonly string[]
   }> = []
 
-  for (const [absPath, entry] of workingContents) {
-    if (entry.count === 0) continue
-    const finalRaw = entry.hadCrlf ? entry.text.replace(/\n/g, '\r\n') : entry.text
-    await writeFile(absPath, finalRaw, { encoding: 'utf8', signal })
-    touchedFiles.push({
-      file: entry.rel,
-      resolvedPath: absPath,
-      editsApplied: entry.count,
-      reasons: entry.reasons,
-    })
+  try {
+    for (const [absPath, entry] of workingContents) {
+      if (entry.count === 0) continue
+      const finalRaw = entry.hadCrlf ? entry.text.replace(/\n/g, '\r\n') : entry.text
+      if (finalRaw === entry.original) continue
+      signal?.throwIfAborted()
+      roundSnapshots.set(absPath, entry.original)
+      await writeFile(absPath, finalRaw, { encoding: 'utf8', signal })
+      touchedFiles.push({
+        file: entry.rel,
+        resolvedPath: absPath,
+        editsApplied: entry.count,
+        reasons: entry.reasons,
+      })
+    }
+    signal?.throwIfAborted()
+  } catch (error: unknown) {
+    await restoreSnapshots(roundSnapshots)
+    throw error
   }
 
-  return { appliedCount, touchedFiles, roundSnapshots, rejections }
+  return { appliedCount: touchedFiles.reduce((count, file) => count + file.editsApplied, 0), touchedFiles, roundSnapshots, rejections }
 }
 
 /** Restore files from a snapshot map (transactional rollback). */
 export async function restoreSnapshots(snapshots: ReadonlyMap<string, string>): Promise<void> {
+  const failures: string[] = []
   for (const [absPath, raw] of snapshots) {
     try {
       await writeFile(absPath, raw, 'utf8')
     } catch {
-      // Best-effort restore
+      failures.push(absPath)
     }
   }
+  if (failures.length > 0) throw new Error(`Failed to restore snapshots for: ${failures.join(', ')}`)
 }
