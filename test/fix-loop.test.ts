@@ -1,0 +1,474 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_OFFLOAD_MODEL, resolveOffloadConfig } from '../src/config.js'
+import {
+  applyProposedEdits,
+  localizeFailures,
+  runFixLoop,
+  synthesizeFastTestCommand,
+  type CheckCommandResult,
+} from '../src/graphs/fix-loop/index.js'
+import type { OffloadLlmClient } from '../src/llm/client.js'
+
+describe('Sequential transactional offload_fix_loop StateGraph', () => {
+  let workDir: string
+
+  beforeEach(async () => {
+    workDir = await mkdtemp(join(tmpdir(), 'dsh-fix-loop-'))
+    await mkdir(join(workDir, 'src/utils'), { recursive: true })
+    await mkdir(join(workDir, 'src/helper'), { recursive: true })
+  })
+
+  afterEach(async () => {
+    await rm(workDir, { recursive: true, force: true })
+  })
+
+  it('deterministically traces failing test files -> 1-hop helper -> 2-hop core implementation file', async () => {
+    await writeFile(
+      join(workDir, 'src/utils/cookie.ts'),
+      'export function parseCookie(raw: string) {\n  const idx = raw.lastIndexOf("=")\n  return raw.slice(idx + 1)\n}\n',
+    )
+    await writeFile(
+      join(workDir, 'src/helper/session.ts'),
+      'import { parseCookie } from "../utils/cookie"\nexport function getToken(h: string) {\n  return parseCookie(h)\n}\n',
+    )
+    await writeFile(
+      join(workDir, 'src/helper/session.test.ts'),
+      [
+        'import { getToken } from "./session"',
+        'test("preserves = in signed token", () => {',
+        '  expect(getToken("sid=abc=def=")).toBe("abc=def=")',
+        '})',
+      ].join('\n'),
+    )
+
+    const fakeFailedCheck: CheckCommandResult = {
+      command: 'vitest run src/helper/session.test.ts',
+      passed: false,
+      exitCode: 1,
+      timedOut: false,
+      signalName: null,
+      durationMs: 120,
+      failureScore: 1,
+      summaryLines: ['Tests 1 failed (1)'],
+      rawOutput: [
+        ' FAIL  src/helper/session.test.ts > preserves = in signed token',
+        'AssertionError: expected "" to be "abc=def="',
+        ' ❯ src/helper/session.test.ts:3:37',
+      ].join('\n'),
+    }
+
+    const loc = await localizeFailures({ cwd: workDir, checkResults: [fakeFailedCheck] })
+    const implPaths = loc.implFiles.map((f) => f.file)
+    expect(implPaths).toContain('src/helper/session.ts')
+    expect(implPaths).toContain('src/utils/cookie.ts')
+    expect(loc.testContextFiles.map((f) => f.file)).toContain('src/helper/session.test.ts')
+    expect(loc.testContextFiles[0]?.content).toContain('expect(getToken("sid=abc=def="))')
+  })
+
+  it('protects test files when allowEditTests=false and preserves original CRLF line endings', async () => {
+    await writeFile(join(workDir, 'src/utils/a.ts'), 'export const x = 1\r\nexport const y = 2\r\n')
+    await writeFile(join(workDir, 'src/utils/a.test.ts'), 'expect(1).toBe(1)\n')
+
+    const res = await applyProposedEdits({
+      cwd: workDir,
+      allowEditTests: false,
+      edits: [
+        {
+          file: 'src/utils/a.test.ts',
+          old_string: 'expect(1).toBe(1)',
+          new_string: 'expect(true).toBe(true)',
+        },
+        {
+          file: 'src/utils/a.ts',
+          old_string: 'export const x = 1',
+          new_string: 'export const x = 42',
+          reason: 'Fix constant value',
+        },
+      ],
+    })
+
+    expect(res.appliedCount).toBe(1)
+    expect(res.rejections).toHaveLength(1)
+    expect(res.rejections[0]).toContain('refused edit to test file')
+    const updated = await readFile(join(workDir, 'src/utils/a.ts'), 'utf8')
+    expect(updated).toBe('export const x = 42\r\nexport const y = 2\r\n')
+    expect(await readFile(join(workDir, 'src/utils/a.test.ts'), 'utf8')).toBe('expect(1).toBe(1)\n')
+  })
+
+  it('runs a sequential self-healing loop: rolls back a bad Round 1 regression patch, succeeds in Round 2, and emits fs/observed + unified diff', async () => {
+    await writeFile(
+      join(workDir, 'src/utils/math.mjs'),
+      [
+        'export function add(a, b) {',
+        '  return a - b',
+        '}',
+        'export function mul(a, b) {',
+        '  return a + b',
+        '}',
+      ].join('\n') + '\n',
+    )
+    await writeFile(
+      join(workDir, 'check.mjs'),
+      [
+        'import { add, mul } from "./src/utils/math.mjs"',
+        'let failed = 0',
+        'if (add(2, 3) !== 5) { console.error(" FAIL src/utils/math.mjs > add\\nAssertionError: expected " + add(2, 3) + " to be 5\\n ❯ src/utils/math.mjs:2:3"); failed++ }',
+        'if (mul(2, 3) !== 6) { console.error(" FAIL src/utils/math.mjs > mul\\nAssertionError: expected " + mul(2, 3) + " to be 6\\n ❯ src/utils/math.mjs:5:3"); failed++ }',
+        'if (failed > 0) { console.log("Tests " + failed + " failed (" + (2 - failed) + " passed)"); process.exit(1) }',
+        'console.log("Test Files  1 passed (1)")',
+        'console.log("Tests  2 passed (2)")',
+      ].join('\n') + '\n',
+    )
+
+    // Round 1 proposes a bad regression (introduces syntax error / keeps 2 failures -> rolled back!)
+    // Round 2 fixes both functions cleanly -> all checks pass!
+    const llmComplete = vi
+      .fn<OffloadLlmClient['complete']>()
+      .mockResolvedValueOnce({
+        model: DEFAULT_OFFLOAD_MODEL,
+        text: JSON.stringify({
+          analysis: 'Trying wrong operator first',
+          edits: [
+            {
+              file: 'src/utils/math.mjs',
+              old_string: '  return a - b',
+              new_string: '  return a / b',
+              reason: 'Bad guess',
+            },
+          ],
+        }),
+      })
+      .mockResolvedValueOnce({
+        model: DEFAULT_OFFLOAD_MODEL,
+        text: JSON.stringify({
+          analysis: 'Both add and mul used the wrong operators.',
+          edits: [
+            {
+              file: 'src/utils/math.mjs',
+              old_string: '  return a - b',
+              new_string: '  return a + b',
+              reason: 'Use + in add()',
+            },
+            {
+              file: 'src/utils/math.mjs',
+              old_string: 'export function mul(a, b) {\n  return a + b\n}',
+              new_string: 'export function mul(a, b) {\n  return a * b\n}',
+              reason: 'Use * in mul()',
+            },
+          ],
+        }),
+      })
+
+    const observeSpy = vi.fn(async (paths: readonly string[]) => new Set(paths))
+
+    const run = await runFixLoop({
+      input: {
+        cwd: workDir,
+        commands: ['node check.mjs'],
+        goal: 'Fix math functions',
+        maxIterations: 3,
+        observeFiles: observeSpy,
+      },
+      config: resolveOffloadConfig(),
+      llmClient: { label: 'mock-flash', complete: llmComplete },
+    })
+
+    expect(run.state.allPassed).toBe(true)
+    expect(run.state.iteration).toBe(2)
+    expect(run.state.llmCalls).toBe(2)
+    expect(run.state.attempts[0]?.status).toBe('rolled-back')
+    expect(run.state.attempts[1]?.status).toBe('resolved')
+    // Second LLM call receives rolled-back history so it doesn't repeat the bad guess
+    expect(llmComplete.mock.calls[1]?.[0].prompt).toContain('rolled-back')
+    expect(observeSpy).toHaveBeenCalledTimes(1)
+    expect(run.state.report).toContain('[Offload Fix Loop] RESOLVED')
+    expect(run.state.report).toContain('[observed: synced at latest version]')
+    expect(run.state.report).toContain('Test Files  1 passed (1)')
+    expect(run.state.report).toContain('-  return a - b')
+    expect(run.state.report).toContain('+  return a * b')
+  })
+
+  it('cleanly rolls back all edits when iteration budget exhausts with zero net progress', async () => {
+    const orig = 'export const val = 0\n'
+    await writeFile(join(workDir, 'src/utils/fail.mjs'), orig)
+    await writeFile(
+      join(workDir, 'always-fail.mjs'),
+      'import { val } from "./src/utils/fail.mjs"\nif (val !== 999) { console.error(" FAIL src/utils/fail.mjs > check\\nAssertionError: expected " + val + " to be 999\\n ❯ src/utils/fail.mjs:1:1"); process.exit(1) }\n',
+    )
+
+    const run = await runFixLoop({
+      input: {
+        cwd: workDir,
+        commands: ['node always-fail.mjs'],
+        maxIterations: 1,
+      },
+      config: resolveOffloadConfig(),
+      llmClient: {
+        label: 'mock-flash',
+        complete: vi.fn().mockResolvedValue({
+          model: DEFAULT_OFFLOAD_MODEL,
+          text: JSON.stringify({
+            analysis: 'Wrong guess',
+            edits: [{ file: 'src/utils/fail.mjs', old_string: 'val = 0', new_string: 'val = 1' }],
+          }),
+        }),
+      },
+    })
+
+    expect(run.state.allPassed).toBe(false)
+    expect(await readFile(join(workDir, 'src/utils/fail.mjs'), 'utf8')).toBe(orig)
+    expect(run.state.report).toContain('[Offload Fix Loop] PARTIAL / UNRESOLVED')
+  })
+
+  it('reuses fresh initialCachedChecks to skip redundant initial check execution while still running live verification after edits', async () => {
+    await writeFile(join(workDir, 'src/utils/v.mjs'), 'export const ok = false\n')
+    await writeFile(
+      join(workDir, 'count-runs.mjs'),
+      [
+        'import { appendFileSync } from "node:fs"',
+        'import { ok } from "./src/utils/v.mjs"',
+        'appendFileSync("runs.log", "1\\n")',
+        'if (!ok) { console.error(" FAIL src/utils/v.mjs > check\\nAssertionError: expected false to be true\\n ❯ src/utils/v.mjs:1:1"); process.exit(1) }',
+        'console.log("Tests  1 passed (1)")',
+      ].join('\n') + '\n',
+    )
+
+    const cached = new Map<string, CheckCommandResult>([
+      [
+        'node count-runs.mjs',
+        {
+          command: 'node count-runs.mjs',
+          passed: false,
+          exitCode: 1,
+          timedOut: false,
+          signalName: null,
+          durationMs: 0,
+          failureScore: 1,
+          summaryLines: ['Tests  1 failed (1)'],
+          rawOutput: ' FAIL src/utils/v.mjs > check\nAssertionError: expected false to be true\n ❯ src/utils/v.mjs:1:1',
+        },
+      ],
+    ])
+
+    const run = await runFixLoop({
+      input: {
+        cwd: workDir,
+        commands: ['node count-runs.mjs'],
+        initialCachedChecks: cached,
+      },
+      config: resolveOffloadConfig(),
+      llmClient: {
+        label: 'mock-flash',
+        complete: vi.fn().mockResolvedValue({
+          model: DEFAULT_OFFLOAD_MODEL,
+          text: JSON.stringify({
+            analysis: 'Flip ok to true',
+            edits: [{ file: 'src/utils/v.mjs', old_string: 'ok = false', new_string: 'ok = true' }],
+          }),
+        }),
+      },
+    })
+
+    expect(run.state.allPassed).toBe(true)
+    // Script ran ONLY ONCE (post-patch live verification), NOT twice (initial cached check was reused)!
+    const runLog = (await readFile(join(workDir, 'runs.log'), 'utf8')).trim().split('\n')
+    expect(runLog).toHaveLength(1)
+  })
+
+  it('anchors large (>450 line) impl files by failing-test symbols and promotes barrel re-export targets to Tier 1', async () => {
+    await mkdir(join(workDir, 'src/barrel'), { recursive: true })
+    const filler = Array.from({ length: 520 }, (_, i) => `export const pad_${i} = ${i}`).join('\n')
+    await writeFile(
+      join(workDir, 'src/barrel/bigImpl.ts'),
+      `${filler}\nexport class BigRouter {\n  redirect = <T extends number = 302>(url: string, code?: T) => {\n    return code ?? 301\n  }\n}\nexport function computeChecksum(input: string) {\n  return input.length + 999\n}\n`,
+    )
+    await writeFile(join(workDir, 'src/barrel/index.ts'), "export { BigRouter, computeChecksum } from './bigImpl'\n")
+    await writeFile(
+      join(workDir, 'src/barrel/index.test.ts'),
+      [
+        "import { BigRouter, computeChecksum } from '.'",
+        'test("redirect and checksum", () => {',
+        '  expect(new BigRouter().redirect("/a")).toBe(302)',
+        '  expect(computeChecksum("abc")).toBe(3)',
+        '})',
+      ].join('\n'),
+    )
+
+    const fakeFailedCheck: CheckCommandResult = {
+      command: 'vitest run src/barrel/index.test.ts',
+      passed: false,
+      exitCode: 1,
+      timedOut: false,
+      signalName: null,
+      durationMs: 80,
+      failureScore: 1,
+      summaryLines: ['Tests 1 failed (1)'],
+      rawOutput: [
+        ' FAIL  src/barrel/index.test.ts > redirect and checksum',
+        'AssertionError: expected 301 to be 302',
+        ' ❯ src/barrel/index.test.ts:3:42',
+      ].join('\n'),
+    }
+
+    const loc = await localizeFailures({ cwd: workDir, checkResults: [fakeFailedCheck] })
+    const big = loc.implFiles.find((f) => f.file === 'src/barrel/bigImpl.ts')
+    expect(big).toBeDefined()
+    expect(big?.isComplete).toBe(false)
+    // Must anchor onto generic arrow class field (`redirect = <T...>`), NOT fall back to line 1!
+    expect(big?.content).toContain('redirect = <T extends number = 302>')
+    expect(big?.content).toContain('return code ?? 301')
+  })
+
+  it('synthesizeFastTestCommand derives safe single-file commands for vitest/jest/pytest and ignores non-test tools', () => {
+    expect(
+      synthesizeFastTestCommand(
+        ['pnpm exec tsc --noEmit', 'pnpm exec vitest run src/a.test.ts src/b.test.ts'],
+        'src/a.test.ts',
+      ),
+    ).toBe('pnpm exec vitest run src/a.test.ts')
+
+    expect(
+      synthesizeFastTestCommand(['npx jest --config jest.unit.js a.test.ts b.test.ts'], 'b.test.ts'),
+    ).toBe('npx jest --config jest.unit.js b.test.ts')
+
+    expect(
+      synthesizeFastTestCommand(['pytest -q tests/test_a.py tests/test_b.py'], 'tests/test_b.py'),
+    ).toBe('pytest -q tests/test_b.py')
+
+    expect(synthesizeFastTestCommand(['pnpm exec tsc --noEmit', 'pnpm test'], 'src/a.test.ts')).toBeUndefined()
+  })
+
+  it('fixes multi-module failures sequentially in Focused Module Mode with isolated rollback and final full check', async () => {
+    await mkdir(join(workDir, 'mock'), { recursive: true })
+    await writeFile(join(workDir, 'src/a.ts'), 'export const a = 0\n')
+    await writeFile(join(workDir, 'src/a.test.ts'), 'import { a } from "./a"\nif (a !== 1) throw new Error("fail a")\n')
+    await writeFile(join(workDir, 'src/b.ts'), 'export const b = 0\n')
+    await writeFile(join(workDir, 'src/b.test.ts'), 'import { b } from "./b"\nif (b !== 2) throw new Error("fail b")\n')
+    await writeFile(
+      join(workDir, 'mock/vitest.mjs'),
+      [
+        'import { readFileSync } from "node:fs"',
+        'const args = process.argv.slice(2).filter((x) => x.endsWith(".test.ts"))',
+        'let fails = 0',
+        'for (const t of args) {',
+        '  if (t.includes("a.test.ts") && !readFileSync("src/a.ts", "utf8").includes("a = 1")) {',
+        '    fails++',
+        '    console.error(" FAIL  src/a.test.ts > checks a\\nAssertionError: expected 0 to be 1\\n ❯ src/a.test.ts:2:1")',
+        '  }',
+        '  if (t.includes("b.test.ts") && !readFileSync("src/b.ts", "utf8").includes("b = 2")) {',
+        '    fails++',
+        '    console.error(" FAIL  src/b.test.ts > checks b\\nAssertionError: expected 0 to be 2\\n ❯ src/b.test.ts:2:1")',
+        '  }',
+        '}',
+        'if (fails > 0) { console.error(`Tests  ${fails} failed (${args.length})`); process.exit(1) }',
+        'console.log(`Test Files  ${args.length} passed (${args.length})`)',
+      ].join('\n'),
+    )
+
+    const llmComplete = vi
+      .fn()
+      // 1. Focused on module a
+      .mockResolvedValueOnce({
+        model: DEFAULT_OFFLOAD_MODEL,
+        text: JSON.stringify({
+          analysis: 'Fix module a constant',
+          edits: [{ file: 'src/a.ts', old_string: 'a = 0', new_string: 'a = 1', reason: 'Set a = 1' }],
+        }),
+      })
+      // 2. Focused on module b -> bad edit, triggers ISOLATED rollback (a.ts MUST stay fixed!)
+      .mockResolvedValueOnce({
+        model: DEFAULT_OFFLOAD_MODEL,
+        text: JSON.stringify({
+          analysis: 'Wrong guess for b',
+          edits: [{ file: 'src/b.ts', old_string: 'b = 0', new_string: 'b = 999', reason: 'Bad guess' }],
+        }),
+      })
+      // 3. Retry on module b -> good edit
+      .mockResolvedValueOnce({
+        model: DEFAULT_OFFLOAD_MODEL,
+        text: JSON.stringify({
+          analysis: 'Fix module b constant',
+          edits: [{ file: 'src/b.ts', old_string: 'b = 0', new_string: 'b = 2', reason: 'Set b = 2' }],
+        }),
+      })
+
+    const run = await runFixLoop({
+      input: {
+        cwd: workDir,
+        commands: ['node mock/vitest.mjs run src/a.test.ts src/b.test.ts'],
+        goal: 'Fix both modules',
+      },
+      config: resolveOffloadConfig(),
+      llmClient: { label: 'mock-flash', complete: llmComplete },
+    })
+
+    expect(run.state.allPassed).toBe(true)
+    expect(run.state.llmCalls).toBe(3)
+    expect(run.state.attempts.map((a) => a.status)).toEqual(['progressed', 'rolled-back', 'resolved'])
+    // Call 1 sees ONLY module a, Call 2 & 3 see ONLY module b
+    expect(llmComplete.mock.calls[0]?.[0].prompt).toContain('Focused Module Mode: Fix ONLY the single failing module "src/a.test.ts"')
+    expect(llmComplete.mock.calls[0]?.[0].prompt).not.toContain('src/b.ts')
+    expect(llmComplete.mock.calls[2]?.[0].prompt).toContain('Focused Module Mode: Fix ONLY the single failing module "src/b.test.ts"')
+    expect(await readFile(join(workDir, 'src/a.ts'), 'utf8')).toBe('export const a = 1\n')
+    expect(await readFile(join(workDir, 'src/b.ts'), 'utf8')).toBe('export const b = 2\n')
+  })
+
+  it('keeps >=4 failing modules in bounded mini-batch mode (avoiding excessive serial LLM RTT overhead)', async () => {
+    await mkdir(join(workDir, 'mock'), { recursive: true })
+    for (let i = 1; i <= 4; i++) {
+      await writeFile(join(workDir, `src/m${i}.ts`), `export const m${i} = 0\n`)
+      await writeFile(
+        join(workDir, `src/m${i}.test.ts`),
+        `import { m${i} } from "./m${i}"\nif (m${i} !== ${i}) throw new Error("fail m${i}")\n`,
+      )
+    }
+    await writeFile(
+      join(workDir, 'mock/vitest.mjs'),
+      [
+        'import { appendFileSync, readFileSync } from "node:fs"',
+        'appendFileSync("runs.log", process.argv.slice(2).join(" ") + "\\n")',
+        'const args = process.argv.slice(2).filter((x) => x.endsWith(".test.ts"))',
+        'let fails = 0',
+        'for (let i = 1; i <= 4; i++) {',
+        '  if (args.some((a) => a.includes(`m${i}.test.ts`)) && !readFileSync(`src/m${i}.ts`, "utf8").includes(`m${i} = ${i}`)) {',
+        '    fails++',
+        '    console.error(` FAIL  src/m${i}.test.ts > m${i}\\nAssertionError: expected 0 to be ${i}\\n ❯ src/m${i}.test.ts:2:1`)',
+        '  }',
+        '}',
+        'if (fails > 0) { console.error(`Tests  ${fails} failed (${args.length})`); process.exit(1) }',
+        'console.log(`Test Files  ${args.length} passed (${args.length})`)',
+      ].join('\n'),
+    )
+
+    const llmComplete = vi.fn().mockResolvedValueOnce({
+      model: DEFAULT_OFFLOAD_MODEL,
+      text: JSON.stringify({
+        analysis: 'Fix all 4 modules in one bounded mini-batch',
+        edits: [1, 2, 3, 4].map((i) => ({
+          file: `src/m${i}.ts`,
+          old_string: `m${i} = 0`,
+          new_string: `m${i} = ${i}`,
+          reason: `Set m${i} = ${i}`,
+        })),
+      }),
+    })
+
+    const run = await runFixLoop({
+      input: {
+        cwd: workDir,
+        commands: ['node mock/vitest.mjs run src/m1.test.ts src/m2.test.ts src/m3.test.ts src/m4.test.ts'],
+      },
+      config: resolveOffloadConfig(),
+      llmClient: { label: 'mock-flash', complete: llmComplete },
+    })
+
+    expect(run.state.allPassed).toBe(true)
+    expect(run.state.focusedQueue).toHaveLength(0)
+    expect(run.state.llmCalls).toBe(1)
+    expect(run.state.fullCycles).toBe(1)
+    expect(llmComplete.mock.calls[0]?.[0].prompt).not.toContain('Focused Module Mode:')
+  })
+})

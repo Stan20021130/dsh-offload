@@ -1,0 +1,77 @@
+import type { ResolvedOffloadConfig } from '../../config.js'
+import type { GraphRunResult } from '../../engine/index.js'
+import type { OffloadLlmClient } from '../../llm/client.js'
+import { createFixLoopGraph } from './graph.js'
+import type { FixLoopInput, FixLoopState } from './types.js'
+
+export { buildUnifiedDiffsForFiles, countFailuresInOutput, extractVerificationReceiptLines, runChecksSequentially } from './checks.js'
+export { formatFixLoopReport } from './formatter.js'
+export { createFixLoopGraph } from './graph.js'
+export type { FixLoopGraphDeps } from './graph.js'
+export { isTestFilePath, localizeFailures, synthesizeFastTestCommand } from './localize.js'
+export type { LocalizationResult } from './localize.js'
+export { applyProposedEdits, buildFixPatchPrompt, generateFixPatch, restoreSnapshots } from './patch.js'
+export type { ApplyEditsOutcome } from './patch.js'
+export type {
+  AppliedFileRecord,
+  CheckCommandResult,
+  FailingAssertionItem,
+  FixLoopAttempt,
+  FixLoopInput,
+  FixLoopState,
+  FixLoopStats,
+  FocusedModuleTask,
+  LlmPatchProposal,
+  LocalizedSourceFile,
+  ProposedEdit,
+} from './types.js'
+
+export interface RunFixLoopOptions {
+  readonly input: FixLoopInput
+  readonly config: ResolvedOffloadConfig
+  readonly llmClient: OffloadLlmClient
+  readonly signal?: AbortSignal
+}
+
+/** Run the sequential, cyclic, transactional `offload_fix_loop` StateGraph end-to-end. */
+export async function runFixLoop(options: RunFixLoopOptions): Promise<GraphRunResult<FixLoopState>> {
+  const maxIterations = Math.max(
+    1,
+    Math.min(8, options.input.maxIterations ?? options.config.fixLoop.maxIterations),
+  )
+
+  const graph = createFixLoopGraph({
+    config: options.config,
+    llmClient: options.llmClient,
+  })
+
+  const initialState: FixLoopState = {
+    input: options.input,
+    startedAtMs: performance.now(),
+    iteration: 0,
+    maxIterations,
+    fullCycles: 0,
+    llmCalls: 0,
+    subagentUsage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, reasoningTokens: 0 },
+    checkResults: [],
+    allPassed: false,
+    currentFailureScore: 0,
+    initialFailureScore: 0,
+    failingAssertions: [],
+    implFiles: [],
+    testContextFiles: [],
+    focusedQueue: [],
+    initialSnapshots: new Map(),
+    modifiedFilesMap: new Map(),
+    attempts: [],
+    observedFiles: [],
+    unifiedDiff: '',
+    report: '',
+  }
+
+  return graph.run(initialState, {
+    maxSteps: Math.max(maxIterations * 4 + 4, 64),
+    timeoutMs: options.config.fixLoop.timeoutMs,
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
+}
