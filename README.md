@@ -12,8 +12,8 @@
 当编译、类型检查、Lint 或多模块单测失败时，将整段 **「校验 → 解析定位 → 生成补丁 → 落盘复测 → 失败回滚重试」** 卸载到隔离的串行 `StateGraph` 中闭环执行：
 
 1. **高触发率官方路由触发与失败缓存复用（零日志压缩、零 System Prompt 篡改）**：结合静态启动期 `systemPrompt.section` 与 DSH 官方 `tools/post-execute`（`additionalContexts` + `form: 'notice'`），在 `pwsh` / `bash` 跑出的构建/类型检查/单测失败瞬间，**原样保留终端输出**并递送精准路由提示（100% 保护 DeepSeek Prefix KV Cache）；同时通过短 TTL `RecentFailedCheckCache` 复用刚失败的校验输出（任何 `edit`/`write` 立即失效），免去首轮重复跑命令的时间，而落盘后的复测始终 100% 实跑。
-2. **按失败位置定位**。自动解析 TypeScript、Vitest、Jest、ESLint、Pytest、Go、Rust 和 Java 报错。模型先收到按层级选出的实现原文窗口，再收到相关的带行号测试片段。每轮实现上下文最多 4 个文件、28,000 字符。验证回滚后，下一轮优先扩展涉及的文件窗口。
-3. **只读父上下文继承 + 原生 `edit` 补丁模式**：默认开启 `fixLoop.inheritParentContext: true`，只读复用父会话完全一致的 `system + tools + derivedMessages` 前缀通过 DSH 原生 `ctx.llm.stream()`（**DeepSeek-V4.1-Flash，`reasoningEffort: low`，不设 `max_tokens`**）直接吃到 **~100% Prefix KV Cache 命中（0.02 元/M）** 且零父→子信息差；模型直接发出原生 `edit` tool-call，由 `StateGraph` 拦截并统一执行事务落盘与校验，绝不向主会话灌入多轮试错垃圾。
+2. **按失败位置定位**。自动解析 TypeScript、Vitest、Jest、ESLint、Pytest、Go、Rust 和 Java 报错。模型先收到按层级选出的实现原文窗口，再收到相关的带行号测试片段；薄 Barrel 导出文件穿透提权真正实现后自动降权，不抢占每轮 4 个文件、28,000 字符的实现上下文配额。验证回滚后，下一轮优先扩展涉及的文件窗口。
+3. **只读父上下文继承 + 原生 `edit` 补丁模式**：默认开启 `fixLoop.inheritParentContext: true`，只读复用父会话完全一致的 `system + tools + derivedMessages` 前缀通过 DSH 原生 `ctx.llm.stream()`（**DeepSeek-V4.1-Flash，`reasoningEffort: low`，不设 `max_tokens`**）直接吃到 **~100% Prefix KV Cache 命中（0.02 元/M）** 且零父→子信息差；模型直接发出原生 `edit` tool-call，由 `StateGraph` 拦截并统一执行事务落盘与校验，若偶发误调非 `edit` 工具则在原前缀内拒收续聊（保留 KV Cache，不掉入冷启动回退），绝不向主会话灌入多轮试错垃圾。
 4. **事务安全网与严格保护**：
    * 默认 `allowEditTests: false`，硬性拒绝任何修改测试文件的补丁；
    * 2–3 个支持单文件快验的失败模块逐个验证，再跑一次原始命令。其余场景使用有界小批量，逐轮执行原始命令。只用完整的复测判断补丁是否通过或取得进展。

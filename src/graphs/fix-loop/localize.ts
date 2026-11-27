@@ -553,6 +553,7 @@ export async function localizeFailures(options: {
     const thinBarrel = isThinBarrelFile(text)
     const barrelMeta = implCandidates.get(implAbs)
     const specs = extractRelativeImportSpecifiers(text, implAbs)
+    let promotedBarrelTarget = false
     for (const spec of specs) {
       const resolved = await resolveRelativeModulePath(implAbs, spec, cwd)
       if (!resolved) continue
@@ -560,7 +561,8 @@ export async function localizeFailures(options: {
       if (isTestFilePath(targetRel)) continue
       if (/(?:^|\/)(?:hono|context|types)\.[cm]?[jt]s$/i.test(targetRel) && !thinBarrel) continue
       if (thinBarrel) {
-        addImpl(resolved, 1, 195, `re-exported by barrel ${implRel}`)
+        addImpl(resolved, 1, 205, `re-exported by barrel ${implRel}`)
+        promotedBarrelTarget = true
         const targetMeta = implCandidates.get(resolved)
         if (targetMeta && barrelMeta) {
           for (const st of barrelMeta.sourceTests) targetMeta.sourceTests.add(st)
@@ -568,6 +570,12 @@ export async function localizeFailures(options: {
       } else {
         addImpl(resolved, 2, 60, `imported by ${implRel}`)
       }
+    }
+    // Demote thin barrel re-export files once their real implementation target is promoted to Tier 1,
+    // so a 28-byte `export * from './jwk'` never steals a MAX_IMPL_FILES slot from the real impl!
+    if (thinBarrel && promotedBarrelTarget && barrelMeta) {
+      barrelMeta.tier = 3
+      barrelMeta.score = 10
     }
   }
 

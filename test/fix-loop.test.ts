@@ -370,6 +370,11 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     // Must anchor onto generic arrow class field (`redirect = <T...>`), NOT fall back to line 1!
     expect(big?.content).toContain('redirect = <T extends number = 302>')
     expect(big?.content).toContain('return code ?? 301')
+    // Thin barrel index.ts must be demoted behind bigImpl.ts so it never steals a Tier-1 slot!
+    const barrelIdx = loc.implFiles.findIndex((f) => f.file === 'src/barrel/index.ts')
+    const implIdx = loc.implFiles.findIndex((f) => f.file === 'src/barrel/bigImpl.ts')
+    expect(implIdx).toBe(0)
+    expect(barrelIdx === -1 || barrelIdx > implIdx).toBe(true)
   })
 
   it('synthesizeFastTestCommand derives safe single-file commands for vitest/jest/pytest and ignores non-test tools', () => {

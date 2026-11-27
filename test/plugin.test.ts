@@ -322,4 +322,72 @@ describe('dsh-offload v0.3 Cordis + DSH ToolsService integration', () => {
       reason: 'The comparison excluded zero. Accept zero.',
     })
   })
+
+  it('recovers from reflexive non-edit tool calls (e.g. read) via KV-cache-preserving continuation instead of cold-start fallback', async () => {
+    const capturedOpts: Array<Record<string, unknown>> = []
+    let turn = 0
+    const fakeLlm = {
+      listProviders: () => [{ id: 'local-gw', name: 'Local GW' }],
+      async *stream(opts: Record<string, unknown>) {
+        capturedOpts.push(opts)
+        turn += 1
+        if (turn === 1) {
+          yield { type: 'usage', usage: { inputTokens: 4000, cacheReadTokens: 8000, outputTokens: 80, reasoningTokens: 40 } }
+          yield {
+            type: 'tool-call-delta',
+            index: 0,
+            id: 'tc-read-1',
+            name: 'read',
+            argumentsDelta: JSON.stringify({ file_path: 'src/a.ts' }),
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'usage', usage: { inputTokens: 80, cacheReadTokens: 12000, outputTokens: 110, reasoningTokens: 30 } }
+        yield { type: 'text-delta', text: '- `src/a.ts`: Fix boundary check.' }
+        yield {
+          type: 'tool-call-delta',
+          index: 0,
+          id: 'tc-edit-2',
+          name: 'edit',
+          argumentsDelta: JSON.stringify({ file_path: 'src/a.ts', old_string: 'x > 0', new_string: 'x >= 0' }),
+        }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      },
+    } as unknown as LlmRuntime
+
+    const parentSys = createSystemMessage('Exact parent system prompt')
+    const parentUser = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix bug in src/a.ts' }] })
+    const parentTools = [
+      { name: 'read', description: 'read file', inputSchema: { type: 'object' } },
+      { name: 'edit', description: 'edit file', inputSchema: { type: 'object' } },
+    ]
+    const client = dshOffload.createDshLlmClient(fakeLlm, {
+      provider: 'local-gw',
+      model: 'deepseek-v4.1-flash',
+      parentPrefix: {
+        provider: 'local-gw',
+        parentModel: 'deepseek-v4.1-flash',
+        tools: parentTools as never,
+        prefixMessages: [parentSys, parentUser],
+      },
+    })
+
+    const res = await client.complete({ system: 'Patch system', prompt: 'Patch prompt' })
+
+    // Must stay on the exact KV-cached prefix (2nd call has system=undefined, same tools, +2 continuation msgs)
+    expect(capturedOpts).toHaveLength(2)
+    expect(capturedOpts[1]?.['system']).toBeUndefined()
+    expect(capturedOpts[1]?.['tools']).toEqual(parentTools)
+    expect((capturedOpts[1]?.['messages'] as unknown[]).length).toBe(5)
+    expect(res.usage).toEqual({
+      inputTokens: 4080,
+      cacheReadTokens: 20000,
+      outputTokens: 190,
+      reasoningTokens: 70,
+    })
+    const parsed = JSON.parse(res.text) as { edits: Array<{ file: string; old_string: string; new_string: string }> }
+    expect(parsed.edits).toHaveLength(1)
+    expect(parsed.edits[0]).toMatchObject({ file: 'src/a.ts', old_string: 'x > 0', new_string: 'x >= 0' })
+  })
 })

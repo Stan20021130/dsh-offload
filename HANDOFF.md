@@ -1,8 +1,8 @@
-# `dsh-offload` 项目交接文档（v0.3.0）
+# `dsh-offload` 项目交接文档（v0.3.1）
 
-> **交接日期**：2026-11-27  
-> **工作区路径**：`f:\plug`  
-> **当前状态**：`offload_fix_loop` v0.3.0 核心架构、稳定性加固、多规模真机 A/B 基准与两段式调度优化全部完成；`pnpm run typecheck`、`pnpm test`（**4 文件 / 30/30 通过**）、`pnpm run build` 均退出码 `0`。
+> **交接日期**：2026-11-28  
+> **工作区路径**：`f:\plug`（Git 仓库已初始化，`cordis.patch.yml` 已清理无秘钥，本地网关配置已隔离至 `.gitignore` 忽略的 `cordis.patch.local.yml`）  
+> **当前状态**：`offload_fix_loop` v0.3.1 核心架构、事务一致性加固、薄 Barrel 降权与 KV Cache 原地续聊全部完成；`pnpm run typecheck`、`pnpm test`（**4 文件 / 35/35 通过**）、`pnpm run build` 均退出码 `0`；在真实 Hono 仓库同环境 `verify-retained.mjs` 上实现 **`N=1 / 2 / 3 / 6 / 10` 全线 5 战全胜**（耗时 `-23% ~ -51%`、真实费用 `-26% ~ -47%`、主会话污染 `-84% ~ -90%`，全部稳定 **3 步收工**）。
 
 ---
 
@@ -28,19 +28,19 @@
 
 ---
 
-## 2. 当前仓库状态与待封版提醒
+## 2. 当前仓库状态
 
-> [!WARNING]
-> **封版 / 提交前必查两项**：
-> 1. **`f:\plug\cordis.patch.yml` 目前保留有本地临时测试网关的 `baseUrl` / `apiKey` / `model` 配置**。正式封版、提交 Git 或打包发布前，务必先恢复为不含秘钥的默认模板（参考 `.env.example`），切勿将秘钥提交到代码库或日志中。
-> 2. **`f:\plug` 当前尚未初始化 Git 仓库**（`git status` 报错 `not a git repository`）；若需版本管理，清理 `cordis.patch.yml` 后再执行 `git init`。
+- **Git 与安全配置已就绪**：
+  - `f:\plug\cordis.patch.yml` 仅保留干净的 `- insert: [{ id: offload, name: 'dsh-offload' }]`，不含任何网关 URL 或秘钥；
+  - 本地测试网关配置位于被 `.gitignore` 忽略的 `cordis.patch.local.yml`（绝不提交）；
+  - 已完成 `v0.3.1` 全部加固 commit（显式验证回执、验证时间预算与事务一致性、有界修复上下文与扩窗重试、验证反馈透传与 `resolved` 收尾提示、薄 Barrel 降权 + KV 原地续聊兜底）。
 
 ### 目录结构
 ```text
 f:\plug\
-├── package.json                    # dsh-offload@0.3.0, exports: ., ./engine, ./fix-loop
-├── cordis.patch.yml                # DSH bundle patch（⚠ 封版前需清理临时网关配置）
-├── README.md                       # 对外使用说明
+├── package.json                    # dsh-offload@0.3.1, exports: ., ./engine, ./fix-loop
+├── cordis.patch.yml                # 干净的 DSH bundle patch（无秘钥）
+├── README.md                       # 对外使用说明（v0.3.1）
 ├── HANDOFF.md                      # 本文档
 ├── src\
 │   ├── index.ts                    # Cordis 插件入口（注册工具、路由器、静态 systemPrompt section）
@@ -52,9 +52,9 @@ f:\plug\
 │   ├── dsh\
 │   │   ├── parent-context.ts       # 只读捕获父会话完整 prefix（system+tools+messages+闭合工具结果）
 │   │   ├── fs-observe.ts           # DSH ctx.fs.resolve/stat + emit('fs/observed') CAS 同步桥
-│   │   └── failure-router.ts       # tools/post-execute 路由器 + RecentFailedCheckCache + S3 已读防抖
+│   │   └── failure-router.ts       # tools/post-execute 路由器 + RecentFailedCheckCache + S3 防抖 + resolved 提示
 │   ├── llm\
-│   │   └── client.ts               # DSH 原生流式客户端（含原生 edit tool-call 拦截）+ HTTP SSE 客户端
+│   │   └── client.ts               # DSH 原生流式客户端（原生 edit 拦截 + KV Cache 原地续聊兜底）+ HTTP SSE 客户端
 │   ├── tools\
 │   │   └── offload-fix-loop.ts     # 注册给主 Agent 的 offload_fix_loop 工具定义与执行胶水
 │   └── graphs\
@@ -65,16 +65,16 @@ f:\plug\
 │       └── fix-loop\
 │           ├── types.ts            # FixLoopState / FocusedModuleTask / CheckCommandResult
 │           ├── checks.ts           # 顺序命令执行、120 行回执提取、错误计分、纯 TS LCS 快照 Diff
-│           ├── localize.ts         # 分层定位器、薄 Barrel 提权、符号锚定窗口、单测快验命令合成
-│           ├── patch.ts            # O(1) 固定窗口 Prompt 构建、JSON 解析、唯一替换与快照回滚
-│           ├── formatter.ts        # 主 Agent 验收报告（Root Causes + Diff + Receipt + Stats）
-│           ├── graph.ts            # 核心循环状态图（两段式调度 + 隔离/整轮回滚 + 优雅预算收尾）
+│           ├── localize.ts         # 分层定位器、薄 Barrel 穿透提权并降权、符号锚定/重试扩窗、单测快验命令合成
+│           ├── patch.ts            # O(1) 固定窗口 Prompt 构建（含已保留文件与回滚思路反馈）、唯一替换与快照回滚
+│           ├── formatter.ts        # 主 Agent 验收报告（先列实际执行回执，再列逐文件根因、观察状态与快照 Diff）
+│           ├── graph.ts            # 核心循环状态图（两段式调度 + 隔离/整轮回滚 + 中断恢复 + 预算收尾）
 │           └── index.ts
 └── test\
     ├── engine.test.ts              # 5 tests
     ├── parsers.test.ts             # 11 tests
-    ├── plugin.test.ts              # 5 tests（含路由器、S3 已读防抖、父前缀继承 + edit 拦截）
-    └── fix-loop.test.ts            # 9 tests（含回滚、缓存复用、大文件符号锚定、2..3 模块 Focused、4+ 小批量）
+    ├── plugin.test.ts              # 6 tests（含路由器、S3 防抖、resolved 提示、父前缀继承 + edit 拦截 + KV 原地续聊）
+    └── fix-loop.test.ts            # 13 tests（含回滚、中断恢复、重试扩窗、薄 Barrel 降权、Focused 隔离回滚、4+ 小批量）
 ```
 
 ---
@@ -99,16 +99,16 @@ flowchart TD
 
 1. **父会话只读前缀继承 + 原生 `edit` Tool-Call 拦截**（`src/dsh/parent-context.ts`、`src/llm/client.ts`）
    - `captureParentPrefix(exec)` 只读快照父会话的 `system + tools + toolHistory + derivedMessages`，并为当前挂起的 `offload_fix_loop` tool-call 补齐轻量合成 `tool-result`，保持消息协议合法且**不污染父会话日志**。
-   - **收益**：① 零交接信息损失；② DeepSeek Prefix KV Cache 命中率 ~100%（`17k~51k` tokens 仅需几厘钱）；③ 直接激活 Flash RL 训练过的原生 `edit` tool-call（**Direct Edit Mode**），在发出 `edit` 前输出每文件 1 行根因摘要，再由 StateGraph 拦截 `edit` 参数并交由事务层安全落盘，避免手写转义 JSON 引发的思维链暴涨。
-   - 若模型误调了非 `edit` 工具（如 `read`），自动回退到无工具纯净 JSON 请求。
+   - **收益**：① 零交接信息损失；② DeepSeek Prefix KV Cache 命中率 ~97%–100%（`17k~51k` tokens 仅需几厘钱）；③ 直接激活 Flash RL 训练过的原生 `edit` tool-call（**Direct Edit Mode**），在发出 `edit` 前输出 `- \`relative/path\`: 根因与修复` 逐文件摘要，再由 StateGraph 拦截 `edit` 参数并交由事务层安全落盘。
+   - **KV Cache 原地续聊兜底**（`v0.3.1` 新增）：若模型在 `DIRECT EDIT MODE` 下条件反射误调 `read`/`grep`/`pwsh`，**不再立刻丢缓存掉进冷启动裸 JSON fallback**，而是在原前缀消息流内直接追加 `isError: true` 的工具拒收消息，保持 ~97.6% KV Cache 命中（仅 ~490 uncached input tokens / ~7s）引导模型立即发原生 `edit`；仅当原地续聊仍失败时才走最终独立 JSON 兜底。
 
 2. **两段式严格顺序调度阈值（经真机实测锁定）**（`src/graphs/fix-loop/localize.ts`、`graph.ts`）
    - **`2 ~ 3` 个失败测试模块**（且可从 `vitest` / `jest` / `pytest` 命令安全提取单文件快验命令）：启用 **Focused Sequential Mode**。每次 LLM 仅聚焦 **1 个模块**（超时钳位 `40s`），修完即跑该单文件快验；通过即锁定、失败则**仅回滚当前模块**（绝不连累已锁定的模块）；每模块最多尝试 2 次，队列清空后统一跑 1 次完整命令做最终验收。
    - **`1` 个或 `4+` 个失败模块**：走 **有界小批量模式**（`MAX_IMPL_FILES = 4`、`MAX_TOTAL_IMPL_CHARS = 28,000`、`llmTimeoutMs = 65,000`），2–3 轮收工，避开单轮塞 5–6 文件触发长尾思考（240s 超时）和 6–10 轮串行 LLM RTT 延迟墙。
-   - **总预算优雅收尾**：每轮 LLM 超时按 `remainingMs - 15s` 动态裁剪；剩余总预算 `< 35s` 时直接进入 `finalize`，确保已修成果、Unified Diff 和 `fs/observed` 完整交付，**绝不撞外层 240s 强杀**。
+   - **总预算优雅收尾与中断回滚**：为回滚和回执预留时间；验证中断自动恢复当轮未验收写入；回滚后的下一轮携带失败断言、被拒绝的修改思路与已保留文件清单，并优先扩展涉及文件窗口。
 
 3. **确定性零 LLM 分层定位器**（`src/graphs/fix-loop/localize.ts`）
-   - **Tier 1**：显式 `targetFiles`、直接编译/运行时报错文件、失败单测的同目录 sibling 实现文件、以及**薄 Barrel 文件（`<= 20` 行纯 `export`）穿透提权**后的真正实现文件（如 `src/middleware/jwk/index.ts` → `src/middleware/jwk/jwk.ts`）。
+   - **Tier 1**：显式 `targetFiles`、直接编译/运行时报错文件、失败单测的同目录 sibling 实现文件、以及**薄 Barrel 文件（`<= 20` 行纯 `export`）穿透提权**后的真正实现文件（`score = 205`，同时**将薄 Barrel 自身降权为 Tier-3 / `score = 10`**，彻底杜绝 28 字节 `export * from './jwk'` 挤掉真正 `jwk.ts` 坑位）。
    - **大文件（`> 450` 行或 `> 18 KB`）按单测符号锚定**：仅提取**该文件自身失败测试**的标识符（防止其他嘈杂套件淹没），支持 TS 泛型类箭头属性（如 `redirect = <T extends number = 302>(...)`），精确提取 `±22` 行窗口。
    - **带行号只读单测摘录**：测试片段每行带 `> 0040 |` 精确行号标记（避免模型数错行浪费数千思考 Token），路由注册在顶部时自动附带前 75 行 setup。
    - **Python 跨语言支持**：支持 `from a.b import c` / `import a.b` 的工作区根目录解析（`@pyroot:`）及 `python -m unittest` 的 `FAILED (failures=N, errors=M)` 计分。
@@ -136,30 +136,31 @@ flowchart TD
 
 所有真机数据均在真实 Hono 仓库（及独立 Python 项目）上通过 `dsh headless` 实测，**成本为“主 Agent + 子 Agent 合计”的空闲时段真实 RMB 费用（高峰 ×2）**。交互式折线图见本次会话产物：[offload-scaling-curve.html](file:///C:/Users/pc/.gemini/antigravity/brain/76e39fd7-dd73-46de-bc48-c758333fb85c/offload-scaling-curve.html)。
 
-### 4.1 规模曲线汇总（Arm A 裸跑 vs Arm C `offload_fix_loop` 定稿策略）
+### 4.1 规模曲线汇总（`v0.3.1` 100% 同环境 `verify-retained.mjs` 代理抓包实测：`bare` vs `retained`）
 
-| 规模 | 场景说明 | Arm A 耗时 / 步数 / 主污染 / 成本 | Arm C 耗时 / 步数 / 主污染 / 成本 | 相对 Arm A |
+| 规模 | 场景说明 | Arm A 裸跑（耗时 / 步数 / 主污染 / 费用） | Arm C 卸载（耗时 / 步数 / 主污染 / 费用） | 相对 Arm A |
 | :--- | :--- | :--- | :--- | :--- |
-| **N=0.5** | S5 Python `unittest`（40行, 3错） | 21.6s / 5步 / 3.5KB / ¥0.0074 | 21.7s (子2.9s) / 3步 / 2.5KB / ¥0.0082 | 盈亏平衡点（差价 0.08 分） |
-| **N=1** | Task 2 未读 282行单文件（1错） | 33.7s / 7步 / 30.5KB / ¥0.0229 | **27.4s** / 3步 / 4.9KB / **¥0.0128** | **快 19%，省钱 44.1%** |
-| **N=2** | S2 799行 `context.ts` + barrel `jwk`（25错） | 105.5s / 23步 / 66.1KB / ¥0.0608 | **35.8s** (子14.1s) / 3步 / 6.0KB / **¥0.0198** | **快 3.0×，省钱 67.5%**（甜点峰值） |
-| **N=3** | 3 独立模块 Focused 连跑 3 轮均值（极差 `45.6~48.3s`） | 72.3s / 10步 / 86.1KB / ¥0.0676 *(Task 1基线)* | **47.3s** (子24.0s) / **3步** / **9.5KB** / **¥0.0244** | **快 34.6%，省钱 63.9%，极差 < 2.7s** |
-| **N=6** | Scale 6（5失败模块, 29错，小批量 2 轮） | 72.3s / 16步 / 122.0KB / ¥0.0860 | 84.1s (子58.8s) / **4步** / **9.1KB** / **¥0.0791** | **省钱 8.0%，主污染 -92.5%，步数 -75%** |
-| **N=10** | Scale 10（9失败模块, 68错，小批量 2 轮） | 87.9s / 14步 / 136.9KB / ¥0.1263 | **87.3s** (子39.0s) / **7步** / **16.6KB** / **¥0.0699** | **省钱 44.6%，主污染 -88%，耗时打平** |
+| **N=1** | `cookie`（1 模块） | 60.9s / 7步 / 38.7KB / ¥0.03894 | **41.9s** (子9.2s) / **3步** / **6.2KB** / **¥0.02061** | **快 31.2%，省钱 47.1%，主污染 -84.0%** |
+| **N=2** | `cookie + jwt`（2 模块 Focused） | 60.8s / 9步 / 47.9KB / ¥0.03318 | **42.5s** (子19.4s) / **3步** / **7.6KB** / **¥0.02212** | **快 30.0%，省钱 33.3%，主污染 -84.2%** |
+| **N=3** | `cookie + jwt + cors`（3 模块 Focused） | 75.5s / 10步 / 58.4KB / ¥0.03688 | **48.2s** (子24.6s) / **3步** / **8.9KB** / **¥0.02703** | **快 36.2%，省钱 26.7%，主污染 -84.8%** |
+| **N=6** | 5 失败模块（含 `jwk` barrel + `context.ts`） | 121.7s / 11步 / 111.1KB / ¥0.07809 | **59.1s** (子36.0s) / **3步** / **11.2KB** / **¥0.04474** | **快 51.4% (2.1×)，省钱 42.7%，主污染 -89.9%** |
+| **N=10** | 9 失败模块（68 错，3 轮小批量） | 93.6s / 17步 / 95.0KB / ¥0.07970 | **72.1s** (子45.2s) / **3步** / **13.1KB** / **¥0.05866** | **快 22.9%，省钱 26.4%，主污染 -86.2%** |
 
-> **补充稳定性套测结果**：
+> **关键一致性指标**：全部 5 个规模均实现 **`steps = 3`、`redundantChecks = 0`、`postResolvedTools = 0`、`testsUntouched = true`**，收尾仅 `2.9s ~ 5.9s`。
+>
+> **补充稳定性套测结果（早期 v0.3.0 验证）**：
 > - **S1（级联导出崩溃 + 逻辑错误）**：PASS，28.9s（子 8.6s），3 步，¥0.0194。
-> - **S3（脏未提交特性 + 修复 + 同文件紧接 `edit`）**：确认保留未提交特性、快照 Diff 排除脏改动、主 Agent 凭借 `fs/observed` 零 `read` 直接 `edit`；该场景暴露了“已读单文件单错”负 ROI（`60.1s` vs `29.5s`），已通过 30s 已读防抖机制修复。
+> - **S3（脏未提交特性 + 修复 + 同文件紧接 `edit`）**：确认保留未提交特性、快照 Diff 排除脏改动、主 Agent 凭借 `fs/observed` 零 `read` 直接 `edit`；并已通过 30s 单文件已读防抖消除负 ROI 边界。
 > - **S4（不可修复的 `assertEqual(1, 2)` 且 `allowEditTests=false`）**：2 轮 / 4.4s 干净早停，0 测试文件被改，实现文件 100% 零残留回滚。
-> - **Task 1（38 `tsc` + 3 子系统，原小批量模式 4 轮实测）**：4 轮成本全部跑赢 Arm A 最佳值（均 `¥0.0503` vs `¥0.0676`，`-25.6%`），但耗时波动 `52.3s ~ 140s+`——正是该方差驱动了本次 `2..3` 模块 Focused Sequential 改造。
+> - **S5（40 行迷你 Python `unittest`）**：`21.7s / ¥0.0082` vs 裸跑 `21.6s / ¥0.0074`（小项目盈亏平衡点）。
 
 ### 4.2 已经证伪的负收益实验（接手人请勿重复踩坑！）
 
-| 已证伪假设 | 实测结果（Scale=6，5 失败模块） | 根因结论 |
+| 已证伪假设 | 实测结果 | 根因结论 |
 | :--- | :--- | :--- |
-| 单轮塞 `MAX_IMPL_FILES = 6` + `llmTimeoutMs = 90s` + 无总预算收尾 | **撞 240s 外层超时**（端到端 `298.4s`） | 单轮同时推理 5–6 个不相关模块引发思维链长尾暴走，且超时后已修成果丢失。已降为 `MAX_IMPL_FILES = 4` + 35s 预算早退。 |
-| `N >= 4` 继续按 1 模块逐个拆单 + 单文件快验 | `111.8s / 179.8s`（`sub=87s/118s`，虽 `subOut` 降至 `1491~2905`、成本降至 `¥0.041~0.054`） | 6–7 次单独起 `pnpm exec vitest` 冷启动 + 6–7 次串行 LLM RTT 叠加，拉高总耗时。 |
-| `N >= 4` 按 1 模块逐个拆单 + 延迟末尾一次全量批验（`deferVerify`） | `122.6s / 181.6s`（`sub=95.7s/110.5s`，成本 `¥0.068/0.084`） | **串行 LLM 调用存在 ~10s/轮不可压缩的 HTTP/TTFT 往返底噪**，6–7 轮串行本身就有 `70~95s` 下限。因此 `deferVerify` 分支已删除，只保留 `2..3` 模块 Focused、`4+` 模块有界小批量。 |
+| 单轮塞 `MAX_IMPL_FILES = 6` + `llmTimeoutMs = 90s` + 无总预算收尾 | Scale=6 **撞 240s 外层超时**（端到端 `298.4s`） | 单轮同时推理 5–6 个不相关模块引发思维链长尾暴走。已降为 `MAX_IMPL_FILES = 4` + 预算早退。 |
+| `N >= 4` 按 1 模块逐个拆单（无论单文件快验还是 `deferVerify` 延迟批验） | Scale=6 `111.8s ~ 181.6s` | 串行 LLM 调用有不可压缩的往返底噪，6–7 轮串行反而不如 2–3 轮 4 文件小批量。只保留 `2..3` 模块 Focused、`4+` 模块有界小批量。 |
+| **`offload_codebase_locate`（纯只读跨文件定位卸载，L1–L4 真机 A/B）** | L1 输（`97.8s / ¥0.075` vs `33.4s / ¥0.024`）、L3 打平（`38.6s / ¥0.031` vs `32.0s / ¥0.031`）、仅 L2 深摸排省步数但费用略高（`¥0.093` vs `¥0.074`） | **物理胜负规律**：DSH 主 Agent 单步可并行发 3–5 个 `grep`/`read`，纯读探索很难靠串行子图跑赢；且带着 `parentPrefix.tools` 要求模型吐纯 JSON 极易误调工具。**已整套回滚砍掉**。 |
 
 ---
 
@@ -185,18 +186,13 @@ flowchart TD
 # 安装依赖
 pnpm install
 
-# 一键全量校验（类型检查 + 30 个单测 + 构建 lib/）
+# 一键全量校验（类型检查 + 35 个单测 + 构建 lib/）
 pnpm run typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }; if ($LASTEXITCODE -eq 0) { pnpm run build }
 ```
 
-### 下一步待办 Roadmap
-1. **封版 `v0.3.0`（优先级 P0）**
-   - 清理 `f:\plug\cordis.patch.yml` 中的本地临时网关 `baseUrl`/`apiKey`/`model`；
-   - 初始化 Git 仓库或合入目标仓库，打 `v0.3.0` tag；
-   - 同步更新 `README.md` 补充“2–3 模块 Focused Sequential / 4+ 模块有界小批量”两段式调度说明与最新实测表。
-2. **可选优化：进一步压低 `N >= 4` 的主 Agent 外壳耗时与小批量方差（优先级 P1）**
-   - 当前 N=6/N=10 子 Agent 仅耗时 `39s~59s`，主 Agent 外壳偶尔占 `25s~48s`；可进一步检查 N=10 主 Agent 多走 3–4 步的触发原因（提示词收口或报告精简）。
-   - `N >= 4` 也可以继续验证 `MAX_IMPL_FILES = 3` vs `4` 在多轮均值上的稳定性差异。
-3. **扩展第二个满足 5 条铁律的 Offload 场景（优先级 P2）**
-   - 候选方向：`offload_refactor_migrate`（跨多文件 API/签名迁移 + 编译验证事务闭环）或 `offload_review_fix`（按 Diff/规则扫描发现逻辑缺陷 + 自动修复验证）。
-   - **立项准入标准**：先用真实仓库建 A/B 基准，确认同时满足「LLM 不可替代 + 严格顺序 + 高频自然触发 + 合并 RMB 成本稳赢裸跑 + `fs/observed` 无缝验收」再合入插件。
+### 下一步候选方向（均符合“强串行外部反馈循环 / 脏活麻烦活”胜负铁律）
+> 经验铁律：**凡主 Agent 能 1 步并行 `grep`/`read` 搞定的纯读任务一律不做；只做“必须多轮串行执行外部工具 + 噪音大 + 需事务清理/回滚”的重活，且先建真机 A/B，打不赢就砍。**
+
+1. **`offload_live_server_verify`（优先级最高，与 `fix_loop` 零重叠）**：本地服务空闲端口拉起 → 等 ready → 跑真实 HTTP/CLI 探针矩阵 → 抓服务端报错堆栈原生 `edit` 修复并重启复测 → `finally` 100% 杀干净进程树不留僵尸端口。
+2. **`offload_repro_and_fix`（补齐 `fix_loop` “尚无失败单测”前段空白）**：无现成红灯或偶发 Flaky 竞态 Bug → 在隔离快照内构造最小复现脚本 / 循环 N 次压测抓出红灯 → 转入 `fix_loop` 修复 → 连跑 N 次稳定全绿 → 自动擦净全部临时脚本与日志探针。
+3. **`offload_refactor_migrate`（复用度最高）**：跨 5–20 个文件的语义/API 契约迁移（4 文件有界批改 + 图内直连 `fix_loop` 兜底 + 整单原子快照回滚）。
