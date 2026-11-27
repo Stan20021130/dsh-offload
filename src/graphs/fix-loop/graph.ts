@@ -508,13 +508,20 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
       }
 
       const modifiedList = [...modifiedMap.values()]
-      const unifiedDiff = await buildUnifiedDiffsForFiles(
-        state.input.cwd,
-        modifiedList,
-        state.initialSnapshots,
-        (absPath) => readFile(absPath, 'utf8'),
-        ctx.signal,
-      )
+      let unifiedDiff = ''
+      let diffError: string | undefined
+      try {
+        unifiedDiff = await buildUnifiedDiffsForFiles(
+          state.input.cwd,
+          modifiedList,
+          state.initialSnapshots,
+          (absPath) => readFile(absPath, { encoding: 'utf8', signal: ctx.signal }),
+          ctx.signal,
+        )
+      } catch (error: unknown) {
+        ctx.signal.throwIfAborted()
+        diffError = error instanceof Error ? error.message : String(error)
+      }
 
       // Emit official DSH `fs/observed` with post-edit CAS version for every modified file!
       const observedSet = state.input.observeFiles && modifiedList.length > 0
@@ -529,6 +536,7 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         modifiedFilesMap: modifiedMap,
         observedFiles,
         unifiedDiff,
+        diffError,
       }
       const { report, stats } = formatFixLoopReport(finalState, {
         showStats: deps.config.showStats,
@@ -543,6 +551,7 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         modifiedFilesMap: modifiedMap,
         observedFiles,
         unifiedDiff,
+        diffError,
         report,
         stats,
       }

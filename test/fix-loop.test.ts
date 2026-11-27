@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_OFFLOAD_MODEL, resolveOffloadConfig } from '../src/config.js'
 import {
   applyProposedEdits,
+  buildUnifiedDiffsForFiles,
   localizeFailures,
   runFixLoop,
   synthesizeFastTestCommand,
@@ -23,6 +24,21 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
 
   afterEach(async () => {
     await rm(workDir, { recursive: true, force: true })
+  })
+
+  it('keeps complete diff hunks and shows the original end of file', async () => {
+    const file = 'src/long.ts'
+    const resolvedPath = join(workDir, file)
+    const longLine = 'x'.repeat(15_000)
+    const diff = await buildUnifiedDiffsForFiles(
+      workDir,
+      [{ file, resolvedPath }],
+      new Map([[resolvedPath, 'original']]),
+      async () => longLine + '\n',
+    )
+    expect(diff).toContain('@@ -1,1 +1,1 @@')
+    expect(diff).toContain('-original\n\\ No newline at end of file\n')
+    expect(diff).toContain('+' + longLine + '\n')
   })
 
   it('deterministically traces failing test files -> 1-hop helper -> 2-hop core implementation file', async () => {
@@ -186,6 +202,8 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     expect(observeSpy).toHaveBeenCalledTimes(1)
     expect(run.state.report).toContain('[Offload Fix Loop] RESOLVED')
     expect(run.state.report).toContain('[observed: synced at latest version]')
+    expect(run.state.report).toContain('(exit=0,')
+    expect(run.state.report.indexOf('Verification Receipt')).toBeLessThan(run.state.report.indexOf('Root Causes'))
     expect(run.state.report).toContain('Test Files  1 passed (1)')
     expect(run.state.report).toContain('-  return a - b')
     expect(run.state.report).toContain('+  return a * b')

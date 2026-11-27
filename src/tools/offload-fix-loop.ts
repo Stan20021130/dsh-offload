@@ -43,9 +43,9 @@ export function createOffloadFixLoopTool(
   return defineTool({
     name: 'offload_fix_loop',
     description:
-      'Use this tool — instead of manually inspecting and editing files one by one — whenever build, typecheck, lint, or test commands are failing or reported as failing. '
-      + 'Call it directly with the verification commands: it runs a sequential, context-isolated diagnose -> localize -> patch -> re-verify StateGraph with automatic rollback on bad edits. '
-      + 'Returns the complete per-file root-cause summary, exact unified diff of every changed line, synced DSH file observation state (ready for direct follow-up edits), and real passing verification receipt (exit code 0 + test counts) so you can report every root cause and fix directly without re-reading files, running git diff, or re-running checks once resolved.',
+      'Delegate failing build, typecheck, lint, or test commands to a sequential repair and verification loop with rollback. '
+      + 'The report starts with the exact verification scope and exit codes, followed by file-by-file fixes, observation status, and the snapshot diff. '
+      + 'Finish directly from a passing receipt that covers the requested scope.',
     parameters: {
       commands: {
         type: 'array',

@@ -250,9 +250,10 @@ describe('dsh-offload v0.3 Cordis + DSH ToolsService integration', () => {
       async *stream(opts: Record<string, unknown>) {
         capturedOpts.push(opts)
         yield { type: 'usage', usage: { inputTokens: 120, cacheReadTokens: 8000, outputTokens: 90, reasoningTokens: 40 } }
+        yield { type: 'text-delta', index: 0, text: '- `src/a.ts`: The comparison excluded zero. Accept zero.' }
         yield {
           type: 'tool-call-delta',
-          index: 0,
+          index: 1,
           id: 'tc-rescue-1',
           name: 'edit',
           argumentsDelta: JSON.stringify({ file_path: 'src/a.ts', old_string: 'x > 0', new_string: 'x >= 0' }),
@@ -310,6 +311,11 @@ describe('dsh-offload v0.3 Cordis + DSH ToolsService integration', () => {
     // Rescued `edit` tool call converted cleanly into valid patch JSON
     const parsed = JSON.parse(res.text) as { edits: Array<{ file: string; old_string: string; new_string: string }> }
     expect(parsed.edits).toHaveLength(1)
-    expect(parsed.edits[0]).toMatchObject({ file: 'src/a.ts', old_string: 'x > 0', new_string: 'x >= 0' })
+    expect(parsed.edits[0]).toMatchObject({
+      file: 'src/a.ts',
+      old_string: 'x > 0',
+      new_string: 'x >= 0',
+      reason: 'The comparison excluded zero. Accept zero.',
+    })
   })
 })

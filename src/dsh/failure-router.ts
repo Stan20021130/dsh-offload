@@ -237,7 +237,7 @@ const SLICING_PIPE_RE = /\|\s*(?:Select-Object|Select-String|head|tail|grep|rg)\
       `Do NOT manually read or edit implementation files to chase these failures — delegate this fix loop immediately by calling \`offload_fix_loop\`:`,
       `\`{"commands": [${JSON.stringify(cleanCmd)}], "goal": "Diagnose and fix all root-cause implementation failures without modifying test files"}\``,
       `(Include any other required verification commands such as typecheck/build in \`commands\`.)`,
-      `\`offload_fix_loop\` returns the complete per-file root-cause summary, exact unified diff of every line changed, synced session observation state, and real passing command receipts — giving you everything needed to report every root cause and fix directly without manually reading files or re-running checks.`,
+      'When the receipt covers the required checks, finish directly from the per-file fixes and snapshot diff in the report.',
     ].join('\n')
 
     const notice: UserMessage = createUserMessage({

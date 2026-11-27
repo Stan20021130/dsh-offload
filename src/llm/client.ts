@@ -69,6 +69,14 @@ function rescueEditToolCallsAsJson(blocks: readonly ContentBlock[], textPrefix: 
   )
   if (editCalls.length === 0) return undefined
 
+  const normalizePath = (file: string) => file.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  const reasons = new Map<string, string>()
+  for (const line of textPrefix.split('\n')) {
+    const entry = /^\s*(?:[-*]|\d+\.)?\s*(?:`([^`]+)`|(\S+?))\s*(?::\s+|—\s+|-\s+)(\S.*)$/.exec(line)
+    const file = entry?.[1] ?? entry?.[2]
+    if (file && entry?.[3]) reasons.set(normalizePath(file), entry[3].trim())
+  }
+
   const edits: Array<{ file: string; old_string: string; new_string: string; replace_all?: boolean; reason?: string }> = []
   for (const call of editCalls) {
     try {
@@ -81,11 +89,15 @@ function rescueEditToolCallsAsJson(blocks: readonly ContentBlock[], textPrefix: 
       const oldStr = typeof parsed['old_string'] === 'string' ? parsed['old_string'] : ''
       const newStr = typeof parsed['new_string'] === 'string' ? parsed['new_string'] : ''
       if (file && oldStr) {
+        const path = normalizePath(file)
+        const matchingPaths = [...reasons.keys()].filter((relativePath) => path.endsWith('/' + relativePath))
+        const reason = reasons.get(path) ?? (matchingPaths.length === 1 ? reasons.get(matchingPaths[0]!) : undefined)
         edits.push({
           file,
           old_string: oldStr,
           new_string: newStr,
           ...(parsed['replace_all'] === true ? { replace_all: true } : {}),
+          ...(reason ? { reason } : {}),
         })
       }
     } catch {
@@ -186,7 +198,7 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
                     '1. Call the `edit` tool directly (emit ALL needed `edit` calls in this single response — one per root cause/hunk) using exact verbatim `old_string` copied from the files below.',
                     '2. NEVER call `read`, `pwsh`, `grep`, `glob`, or `write` — every required file is already below and all verification checks will run automatically right after your `edit` calls.',
                     '3. NEVER edit test files unless explicitly allowed below.',
-                    '4. BEFORE emitting your `edit` calls, write a concise bullet list (1 line per modified file) stating the exact root cause and which failing test/compiler error(s) each edit resolves — the parent agent relies directly on this summary so it does not need to re-read files.',
+                    '4. Before the edit calls, write one bullet per changed file in the format "- `relative/path`: exact root cause and fix". Use the same path as in the edit call.',
                     '5. Keep internal reasoning brief and direct: jump straight from each failing assertion to the exact buggy line.',
                     '',
                     request.prompt,

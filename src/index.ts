@@ -90,7 +90,7 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
           text: ({ scope }) =>
             ctx.tools.get('offload_fix_loop', scope as never) === undefined
               ? ''
-              : 'Use the offload_fix_loop tool — not manual pwsh + read + edit loops — whenever build, typecheck, lint, or test commands are failing (or reported as failing). Call offload_fix_loop directly with the failing verification commands instead of manually inspecting and editing files one by one: it runs an isolated diagnose -> localize -> patch -> re-verify loop with automatic rollback, marks every modified file observed in this session, and returns the complete per-file root-cause summary, exact unified diff, and real passing command receipts. When offload_fix_loop reports RESOLVED, rely on its root-cause summary, diff, and passing receipt directly without calling read, git diff, or re-running the same checks.',
+              : 'Delegate failing build, typecheck, lint, or test commands to offload_fix_loop. Include the exact verification scope the user needs. When its RESOLVED or ALREADY PASSING receipt covers that scope, finish directly using the reported file-by-file fixes and snapshot diff. For follow-up work, use synchronized files directly and address only missing evidence or outstanding checks.',
         }),
       )
     }

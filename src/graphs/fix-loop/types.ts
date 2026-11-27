@@ -129,6 +129,7 @@ export interface FixLoopState extends Record<string, unknown> {
   readonly attempts: readonly FixLoopAttempt[]
   readonly observedFiles: readonly string[]
   readonly unifiedDiff: string
+  readonly diffError?: string
   readonly report: string
   readonly stats?: FixLoopStats
 }

@@ -305,8 +305,8 @@ function computeLineDiffOps(oldLines: readonly string[], newLines: readonly stri
 
 /** Format a clean standard unified diff with 2 lines of surrounding context from exact pre/post snapshots. */
 function buildUnifiedSnapshotDiff(relFile: string, before: string, after: string, context = 2): string {
-  const oldLines = before.replace(/\r\n/g, '\n').split('\n')
-  const newLines = after.replace(/\r\n/g, '\n').split('\n')
+  const oldLines = before.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const newLines = after.match(/[^\n]*\n|[^\n]+$/g) ?? []
   const ops = computeLineDiffOps(oldLines, newLines)
 
   const changedIndices: number[] = []
@@ -338,10 +338,14 @@ function buildUnifiedSnapshotDiff(relFile: string, before: string, after: string
       if (op.kind !== 'add') oldCount++
       if (op.kind !== 'del') newCount++
     }
-    out.push(`@@ -${first.oldLineNo},${oldCount} +${first.newLineNo},${newCount} @@`)
+    const oldStart = oldCount === 0 ? first.oldLineNo - 1 : first.oldLineNo
+    const newStart = newCount === 0 ? first.newLineNo - 1 : first.newLineNo
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`)
     for (const op of slice) {
       const prefix = op.kind === 'del' ? '-' : op.kind === 'add' ? '+' : ' '
-      out.push(`${prefix}${op.line}`)
+      const terminated = op.line.endsWith('\n')
+      out.push(prefix + (terminated ? op.line.slice(0, -1) : op.line))
+      if (!terminated) out.push('\\ No newline at end of file')
     }
   }
   return out.join('\n')
@@ -357,23 +361,20 @@ export async function buildUnifiedDiffsForFiles(
   modifiedFiles: readonly { readonly file: string; readonly resolvedPath: string }[],
   initialSnapshots: ReadonlyMap<string, string>,
   readCurrent: (absPath: string) => Promise<string>,
-  _signal?: AbortSignal,
+  signal?: AbortSignal,
 ): Promise<string> {
   if (modifiedFiles.length === 0) return ''
 
   const blocks: string[] = []
   for (const item of modifiedFiles) {
+    signal?.throwIfAborted()
     const before = initialSnapshots.get(item.resolvedPath)
-    if (before === undefined) continue
-    try {
-      const after = await readCurrent(item.resolvedPath)
-      if (before !== after) {
-        const diff = buildUnifiedSnapshotDiff(item.file, before, after, 2)
-        if (diff) blocks.push(diff)
-      }
-    } catch {
-      // Skip unreadable file
+    if (before === undefined) throw new Error(`Missing the original snapshot of ${item.file}`)
+    const after = await readCurrent(item.resolvedPath)
+    if (before !== after) {
+      const diff = buildUnifiedSnapshotDiff(item.file, before, after, 2)
+      if (diff) blocks.push(diff)
     }
   }
-  return blocks.join('\n\n').slice(0, 14_000)
+  return blocks.length > 0 ? `${blocks.join('\n')}\n` : ''
 }
