@@ -6,21 +6,22 @@
 
 ---
 
-## 核心能力（v0.3.0）
+## 核心能力（v0.3.1）
 
 ### `offload_fix_loop` — 串行确定性报错自愈闭环
 当编译、类型检查、Lint 或多模块单测失败时，将整段 **「校验 → 解析定位 → 生成补丁 → 落盘复测 → 失败回滚重试」** 卸载到隔离的串行 `StateGraph` 中闭环执行：
 
 1. **高触发率官方路由触发与失败缓存复用（零日志压缩、零 System Prompt 篡改）**：结合静态启动期 `systemPrompt.section` 与 DSH 官方 `tools/post-execute`（`additionalContexts` + `form: 'notice'`），在 `pwsh` / `bash` 跑出的构建/类型检查/单测失败瞬间，**原样保留终端输出**并递送精准路由提示（100% 保护 DeepSeek Prefix KV Cache）；同时通过短 TTL `RecentFailedCheckCache` 复用刚失败的校验输出（任何 `edit`/`write` 立即失效），免去首轮重复跑命令的时间，而落盘后的复测始终 100% 实跑。
-2. **精准确定性定位（消除开放式 ReAct 发散摸索）**：自动解析跨语言报错（TypeScript / Vitest / Jest / ESLint / Pytest / Go / Rust / Java），保留全部独立失败用例与自定义异常栈帧；只读测试片段自动标注精确行号与 `>` 报错行高亮标记（并按需携带顶部测试路由 setup），实现文件按 Tier 分层全量加载且严防截断。
+2. **按失败位置定位**。自动解析 TypeScript、Vitest、Jest、ESLint、Pytest、Go、Rust 和 Java 报错。模型先收到按层级选出的实现原文窗口，再收到相关的带行号测试片段。每轮实现上下文最多 4 个文件、28,000 字符。验证回滚后，下一轮优先扩展涉及的文件窗口。
 3. **只读父上下文继承 + 原生 `edit` 补丁模式**：默认开启 `fixLoop.inheritParentContext: true`，只读复用父会话完全一致的 `system + tools + derivedMessages` 前缀通过 DSH 原生 `ctx.llm.stream()`（**DeepSeek-V4.1-Flash，`reasoningEffort: low`，不设 `max_tokens`**）直接吃到 **~100% Prefix KV Cache 命中（0.02 元/M）** 且零父→子信息差；模型直接发出原生 `edit` tool-call，由 `StateGraph` 拦截并统一执行事务落盘与校验，绝不向主会话灌入多轮试错垃圾。
 4. **事务安全网与严格保护**：
    * 默认 `allowEditTests: false`，硬性拒绝任何修改测试文件的补丁；
-   * 每轮落盘前内存快照，若复测失败数未严格下降自动回滚该轮坏补丁，并带着失败教训继续下一轮（有界循环 `maxIterations: 5`）；
+   * 2–3 个支持单文件快验的失败模块逐个验证，再跑一次原始命令。其余场景使用有界小批量，逐轮执行原始命令。只用完整的复测判断补丁是否通过或取得进展。
+   * 总预算为回滚和交付留出时间。验证中断会恢复当轮未验收的写入。全量验证未完成时，回执标明已通过的快验及待执行的命令。
    * 保留文件原有 CRLF / LF 行尾格式。
 5. **主 Agent 无缝自然接受**：
    * 所有修改后的文件自动通过 DSH `ctx.fs` 发射带最新 CAS 版本号的 `fs/observed` 事件，主 Agent 后续可直接 `edit`；
-   * 结案报告基于工具运行前后精确快照生成 **纯本次改动的 Unified Diff**（不受脏工作区已有改动干扰），并附带显式 `0 test files modified` 守卫声明与 **真实命令绿灯凭证（`exit code 0` + `Test Files / Tests` 统计）**。
+   * 回执先列实际执行命令、退出码和可提取的测试数，再列逐文件根因、文件版本同步状态和本次改动的完整快照 Unified Diff。`allowEditTests=false` 时，报告包含测试文件改动数。
 
 ---
 

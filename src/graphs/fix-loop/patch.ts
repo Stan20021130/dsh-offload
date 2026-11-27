@@ -10,7 +10,7 @@ const FIX_PATCH_SYSTEM_PROMPT = `You are a surgical code-fixing engineer running
 You are given:
 1. Exact failing verification command(s) and assertion/compiler errors across the codebase
 2. Focused read-only excerpts of failing tests showing exact expected behavior
-3. Full verbatim source code of the implicated implementation files
+3. Verbatim source windows or full text of the implicated implementation files
 4. History of any prior patch attempts (never repeat a rolled-back or failed edit)
 
 Your job: map each failing assertion directly to its root cause in the provided implementation files and return ONLY ONE valid JSON object with exact literal search-and-replace edits:
@@ -36,62 +36,67 @@ STRICT RULES:
 /** Build a clean, O(1) fixed-window prompt containing ONLY current state (never accumulating stale logs!). */
 export function buildFixPatchPrompt(state: Readonly<FixLoopState>): string {
   const parts: string[] = []
-  parts.push(`Iteration: ${state.iteration} of ${state.activeModule ? Math.max(state.maxIterations, state.llmCalls + state.focusedQueue.length) : state.maxIterations}`)
+  let chars = 0
+  const append = (part: string): void => {
+    const size = part.length + (parts.length > 0 ? 1 : 0)
+    if (chars + size > MAX_PROMPT_CHARS) return
+    chars += size
+    parts.push(part)
+  }
+  append(`Iteration: ${state.iteration} of ${state.activeModule ? Math.max(state.maxIterations, state.llmCalls + state.focusedQueue.length) : state.maxIterations}`)
   if (state.activeModule) {
     const remaining = Math.max(0, state.focusedQueue.length - 1)
-    parts.push(
+    append(
       `Focused Module Mode: Fix ONLY the single failing module "${state.activeModule.id}" below (${remaining} other module(s) queued next). Keep reasoning brief and surgical.`,
     )
   }
   if (state.input.goal) {
-    parts.push(`Goal: ${state.input.goal}`)
+    append(`Goal: ${state.input.goal.slice(0, 6_000)}${state.input.goal.length > 6_000 ? ' [additional goal text omitted]' : ''}`)
   }
-  parts.push(`Allow editing test files: ${state.input.allowEditTests === true ? 'YES' : 'NO (strictly forbidden)'}`)
-  parts.push(
-    `Checks status: ${state.checkResults
-      .map((r) => `\`${r.command}\` => ${r.passed ? 'PASS' : `FAIL (exit=${r.exitCode ?? 'err'}, score=${r.failureScore})`}`)
-      .join(' | ')}`,
-  )
+  append(`Allow editing test files: ${state.input.allowEditTests === true ? 'YES' : 'NO (strictly forbidden)'}`)
 
-  if (state.attempts.length > 0) {
-    parts.push('\n## Prior Attempts (Do NOT repeat failed/rolled-back approaches)')
-    for (const att of state.attempts) {
-      parts.push(
-        `- Iteration ${att.iteration} [${att.status}]: errors ${att.errorsBefore} -> ${att.errorsAfter}; files=[${att.editedFiles.join(', ')}]${att.note ? `; note: ${att.note}` : ''}`,
-      )
+  if (state.implFiles.length > 0) {
+    append('\n## Editable Implementation Files (verbatim source)')
+    for (const f of state.implFiles) {
+      append([
+        `<file path="${f.file}" totalLines="${f.totalLines}" complete="${f.isComplete}" reason="${f.reason}">`,
+        f.content,
+        '</file>',
+      ].join('\n'))
     }
   }
 
-  parts.push('\n## Current Failing Assertions / Compiler Errors')
-  for (const [idx, a] of state.failingAssertions.entries()) {
+  append('\n## Current Failing Assertions / Compiler Errors')
+  for (const [idx, a] of state.failingAssertions.slice(0, 12).entries()) {
     const loc = a.file ? `${a.file}${a.line ? `:${a.line}` : ''}` : ''
-    parts.push(
+    append(
       `${idx + 1}. [${a.category}${a.code ? ` ${a.code}` : ''}]${loc ? ` ${loc}` : ''}${a.testName ? ` <${a.testName}>` : ''}: ${a.message}`,
     )
     if (a.excerpt && a.excerpt !== a.message) {
-      parts.push(a.excerpt.slice(0, 550))
+      append(a.excerpt.slice(0, 550))
     }
   }
 
   if (state.testContextFiles.length > 0) {
-    parts.push('\n## Failing Test Excerpts (READ-ONLY — exact line numbers marked with `>` on failing lines)')
-    for (const tf of state.testContextFiles) {
-      parts.push(`<test_file path="${tf.file}" reason="${tf.reason}">`)
-      parts.push(tf.content.slice(0, 4200))
-      parts.push('</test_file>')
+    append('\n## Failing Test Excerpts (read-only, with > on failing lines)')
+    for (const tf of state.testContextFiles.slice(0, 4)) {
+      append([`<test_file path="${tf.file}" reason="${tf.reason}">`, tf.content, '</test_file>'].join('\n'))
     }
   }
 
-  if (state.implFiles.length > 0) {
-    parts.push('\n## Editable Implementation Files (VERBATIM SOURCE — copy exact `old_string` from here)')
-    for (const f of state.implFiles) {
-      parts.push(`<file path="${f.file}" totalLines="${f.totalLines}" complete="${f.isComplete}" reason="${f.reason}">`)
-      parts.push(f.content)
-      parts.push('</file>')
+  if (state.attempts.length > 0) {
+    append('\n## Prior Attempts')
+    for (const att of state.attempts.slice(-2)) {
+      append(`- Round ${att.iteration} [${att.status}] ${att.errorsBefore} → ${att.errorsAfter}. ${att.editedFiles.join(', ')} ${att.note?.slice(0, 500) ?? ''}`)
     }
   }
-
-  return parts.join('\n').slice(0, MAX_PROMPT_CHARS)
+  if (state.checkResults.length > 0) {
+    append('\n## Checks')
+    for (const r of state.checkResults) {
+      append(`- ${r.passed ? 'PASS' : 'FAIL'} ${r.command.slice(0, 500)}`)
+    }
+  }
+  return parts.join('\n')
 }
 
 function parsePatchJson(rawText: string, modelLabel: string): LlmPatchProposal {

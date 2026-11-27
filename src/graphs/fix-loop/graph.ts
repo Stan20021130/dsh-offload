@@ -127,16 +127,28 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
     .addNode('localize', async (state, ctx) => {
       let focusedQueue = state.focusedQueue
       let localized: Awaited<ReturnType<typeof localizeFailures>> | undefined
-      if (focusedQueue.length === 0) {
+      const nextModule = focusedQueue[0]
+      const lastAttempt = state.attempts.at(-1)
+      const canExpand = (!nextModule || nextModule.attempts > 0)
+        && (lastAttempt?.status === 'rolled-back' || lastAttempt?.status === 'patch-error')
+      const expandFiles = canExpand
+        ? lastAttempt.editedFiles.length ? lastAttempt.editedFiles : state.implFiles.slice(0, 1).map((file) => file.file)
+        : undefined
+      if (!nextModule || expandFiles?.length) {
         const remainingMs = workRemaining(state)
         if (remainingMs < 1) return { stopReason: 'budget' }
         localized = await localizeFailures({
           cwd: state.input.cwd,
           checkResults: state.checkResults,
           targetFiles: state.input.targetFiles,
+          expandFiles,
           signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(remainingMs)]),
         })
         if (state.attempts.length === 0) focusedQueue = localized.focusedModules
+        if (nextModule) {
+          const refreshed = localized.focusedModules.find((module) => module.id === nextModule.id)
+          if (refreshed) focusedQueue = [{ ...refreshed, attempts: nextModule.attempts }, ...focusedQueue.slice(1)]
+        }
       }
 
       const active = focusedQueue[0]

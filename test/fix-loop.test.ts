@@ -391,6 +391,33 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     expect(synthesizeFastTestCommand(['pnpm exec tsc --noEmit', 'pnpm test'], 'src/a.test.ts')).toBeUndefined()
   })
 
+  it('fits four primary files while preserving anchor lines and expanding the retried file', async () => {
+    const files = [1, 2, 3, 4].map((index) => `src/module${index}.ts`)
+    const source = Array.from({ length: 200 }, (_, index) => `const line${index + 1} = '${'x'.repeat(65)}'`).join('\n')
+    for (const file of files) await writeFile(join(workDir, file), source)
+    const checkResults: CheckCommandResult[] = [{
+      command: 'tsc --noEmit',
+      passed: false,
+      exitCode: 2,
+      timedOut: false,
+      signalName: null,
+      durationMs: 100,
+      rawOutput: files.map((file, index) => `${file}(101,1): error TS2322: Invalid assignment in module ${index + 1}`).join('\n'),
+      failureScore: files.length,
+      summaryLines: [],
+    }]
+    const input = { cwd: workDir, checkResults, targetFiles: files }
+    const first = await localizeFailures(input)
+    const retry = await localizeFailures({ ...input, expandFiles: files.slice(0, 1) })
+    for (const result of [first, retry]) {
+      expect(result.implFiles.map((file) => file.file)).toEqual(files)
+      expect(result.implFiles.reduce((chars, file) => chars + file.content.length, 0)).toBeLessThanOrEqual(28_000)
+      expect(result.implFiles.every((file) => file.content.includes('const line101 ='))).toBe(true)
+    }
+    expect(first.implFiles[0]?.content.includes('const line70 =')).toBe(false)
+    expect(retry.implFiles[0]?.content.includes('const line70 =')).toBe(true)
+  })
+
   it.each([false, true])('keeps focused edits with isolated rollback (final full check times out: %s)', async (fullCheckTimesOut) => {
     await mkdir(join(workDir, 'mock'), { recursive: true })
     await writeFile(join(workDir, 'src/a.ts'), 'export const a = 0\n')

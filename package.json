@@ -1,6 +1,6 @@
 {
   "name": "dsh-offload",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zero-dependency LLM micro-graph task offloading plugin for DeepSeek Harness (DSH): sequential, context-isolated, transactional self-healing fix loops with DSH fs/observed handoff.",
   "license": "MIT",
   "type": "module",
