@@ -193,6 +193,26 @@ export function registerFailingCheckRouter(ctx: Context, cache?: RecentFailedChe
     // Any file-mutating tool immediately invalidates cached check failures for this session
     if (MUTATING_TOOL_NAMES.has(exec.name)) {
       cache?.invalidate(sessionKey)
+      if (exec.name === 'offload_fix_loop' && decision.kind === 'accept' && !result.isError) {
+        const value = decision.value ?? result.value
+        if (value && typeof value === 'object' && !Array.isArray(value) && value['resolved'] === true) {
+          const notice = createUserMessage({
+            source: {
+              kind: 'dsh-offload-router',
+              form: 'notice',
+              summary: 'Offload verification completed',
+            },
+            content: [{
+              type: 'text',
+              text: 'The offload receipt is final verification for its listed commands. When they cover the user’s request, give the final answer from the reported fixes, test counts, and snapshot diff. Run a check only for a scope still required by the request.',
+            }],
+          })
+          return {
+            ...decision,
+            additionalContexts: [...(decision.additionalContexts ?? []), notice],
+          }
+        }
+      }
       return decision
     }
 

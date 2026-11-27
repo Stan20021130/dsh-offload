@@ -250,10 +250,10 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
       "if (answer === 1) { console.error('Tests  3 failed'); process.exit(1) }",
       'setTimeout(() => {}, 30_000)',
     ].join('\n'))
-    const defaultConfig = resolveOffloadConfig()
     const run = await runFixLoop({
       input: { cwd: workDir, commands: ['node check.mjs'], targetFiles: [file] },
-      config: { ...defaultConfig, fixLoop: { ...defaultConfig.fixLoop, timeoutMs: 2_200 } },
+      config: resolveOffloadConfig({ fixLoop: { timeoutMs: 15_000 } }),
+      startedAtMs: performance.now() - 9_000,
       llmClient: {
         label: 'mock-flash',
         async complete() {
@@ -437,7 +437,8 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
         '  }',
         '  if (t.includes("b.test.ts") && !readFileSync("src/b.ts", "utf8").includes("b = 2")) {',
         '    fails++',
-        '    console.error(" FAIL  src/b.test.ts > checks b\\nAssertionError: expected 0 to be 2\\n ❯ src/b.test.ts:2:1")',
+        '    const actual = readFileSync("src/b.ts", "utf8").match(/b = (\\d+)/)?.[1]',
+        '    console.error(" FAIL  src/b.test.ts > checks b\\nAssertionError: expected " + actual + " to be 2\\n ❯ src/b.test.ts:2:1")',
         '  }',
         '}',
         'if (fails > 0) { console.error(`Tests  ${fails} failed (${args.length})`); process.exit(1) }',
@@ -499,6 +500,9 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     expect(llmComplete.mock.calls[0]?.[0].prompt).toContain('Focused Module Mode: Fix ONLY the single failing module "src/a.test.ts"')
     expect(llmComplete.mock.calls[0]?.[0].prompt).not.toContain('src/b.ts')
     expect(llmComplete.mock.calls[2]?.[0].prompt).toContain('Focused Module Mode: Fix ONLY the single failing module "src/b.test.ts"')
+    expect(llmComplete.mock.calls[2]?.[0].prompt).toContain('Earlier rounds kept changes in: src/a.ts')
+    expect(llmComplete.mock.calls[2]?.[0].prompt).toContain('AssertionError: expected 999 to be 2')
+    expect(llmComplete.mock.calls[2]?.[0].prompt).toContain('Rejected approach: Wrong guess for b')
     expect(await readFile(join(workDir, 'src/a.ts'), 'utf8')).toBe('export const a = 1\n')
     expect(await readFile(join(workDir, 'src/b.ts'), 'utf8')).toBe('export const b = 2\n')
   })

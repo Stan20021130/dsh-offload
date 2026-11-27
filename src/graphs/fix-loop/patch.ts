@@ -54,6 +54,10 @@ export function buildFixPatchPrompt(state: Readonly<FixLoopState>): string {
     append(`Goal: ${state.input.goal.slice(0, 6_000)}${state.input.goal.length > 6_000 ? ' [additional goal text omitted]' : ''}`)
   }
   append(`Allow editing test files: ${state.input.allowEditTests === true ? 'YES' : 'NO (strictly forbidden)'}`)
+  if (state.modifiedFilesMap.size > 0) {
+    const retainedFiles = [...state.modifiedFilesMap.values()].map((file) => file.file).join(', ')
+    append(`Earlier rounds kept changes in: ${retainedFiles.slice(0, 600)}. Use the current source and failure evidence below.`)
+  }
 
   if (state.implFiles.length > 0) {
     append('\n## Editable Implementation Files (verbatim source)')
@@ -88,6 +92,9 @@ export function buildFixPatchPrompt(state: Readonly<FixLoopState>): string {
     append('\n## Prior Attempts')
     for (const att of state.attempts.slice(-2)) {
       append(`- Round ${att.iteration} [${att.status}] ${att.errorsBefore} → ${att.errorsAfter}. ${att.editedFiles.join(', ')} ${att.note?.slice(0, 500) ?? ''}`)
+      if (att.status === 'rolled-back' && att.analysis.trim()) {
+        append(`  Rejected approach: ${att.analysis.slice(0, 250)}`)
+      }
     }
   }
   if (state.checkResults.length > 0) {

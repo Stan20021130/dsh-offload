@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises'
 import type { ResolvedOffloadConfig } from '../../config.js'
 import { END, StateGraph, type CompiledGraph } from '../../engine/index.js'
 import type { OffloadLlmClient } from '../../llm/client.js'
+import { cleanBuildLog } from '../triage/cleaner.js'
+import { parseAndClusterErrors } from '../triage/parsers.js'
 import { buildUnifiedDiffsForFiles, runChecksSequentially } from './checks.js'
 import { formatFixLoopReport } from './formatter.js'
 import { localizeFailures } from './localize.js'
@@ -265,7 +267,10 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         ctx.record({ status, checks: run.results.map((r) => r.durationMs), touchedFiles: editedFiles })
         if (!verified) {
           const note = run.results.filter((r) => !r.passed).slice(0, 2)
-            .map((r) => r.summaryLines[0] ?? `exit=${r.exitCode}`).join(' / ')
+            .map((result) => {
+              const parsed = parseAndClusterErrors(cleanBuildLog(result.rawOutput).cleaned, 1)
+              return parsed.clusters[0]?.message.slice(0, 280) ?? result.summaryLines[0] ?? `exit=${result.exitCode}`
+            }).join(' / ')
           return finishAttempt(state, attempt(status, run.totalFailureScore, note))
         }
 

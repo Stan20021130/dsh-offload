@@ -123,6 +123,10 @@ describe('dsh-offload v0.3 Cordis + DSH ToolsService integration', () => {
     expect(text).toContain('[Offload Fix Loop] RESOLVED')
     expect(text).toContain('[observed: synced at latest version]')
     expect(text).toContain('Tests  1 passed (1)')
+    expect(res.additionalContexts?.[0]?.content[0]).toMatchObject({
+      type: 'text',
+      text: expect.stringContaining('final verification for its listed commands'),
+    })
     expect(await readFile(join(workDir, 'app.mjs'), 'utf8')).toBe('export const answer = 42\n')
 
     // Confirm unified DeepSeek-V4.1-Flash policy: model=deepseek-flash, reasoningEffort=low, NO maxTokens!
