@@ -1,6 +1,7 @@
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
     'offload-fix-loop': true
+    'offload-refactor-migrate': true
   }
 }
 
@@ -10,7 +11,7 @@ import type { ContentBlock, GenerateOptions, LlmRuntime, Message, ToolCallBlock,
 import { DEFAULT_OFFLOAD_MODEL, DEFAULT_REASONING_EFFORT, type ResolvedOffloadConfig } from '../config.js'
 import type { DshParentPrefix } from '../dsh/parent-context.js'
 
-export type OffloadLlmPurpose = 'offload-fix-loop'
+export type OffloadLlmPurpose = 'offload-fix-loop' | 'offload-refactor-migrate'
 
 export interface LlmCompletionRequest {
   readonly system: string
@@ -192,14 +193,19 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
               type: 'text',
               text: hasNativeEditTool
                 ? [
-                    '[offload_fix_loop — DIRECT EDIT MODE]',
-                    'You inherit the full parent conversation above. All implicated implementation files and failing assertions are provided verbatim below.',
+                    `[${purpose === 'offload-refactor-migrate' ? 'offload_refactor_migrate' : 'offload_fix_loop'} — DIRECT EDIT MODE]`,
+                    purpose === 'offload-refactor-migrate'
+                      ? 'You inherit the full parent conversation above. The migration rule and all target files for this batch are provided verbatim below.'
+                      : 'You inherit the full parent conversation above. All implicated implementation files and failing assertions are provided verbatim below.',
                     'Instructions:',
-                    '1. Call the `edit` tool directly (emit ALL needed `edit` calls in this single response — one per root cause/hunk) using exact verbatim `old_string` copied from the files below.',
-                    '2. All files below are ALREADY read and observed for you — do NOT call `read` before calling `edit`, and NEVER call `pwsh`, `grep`, `glob`, or `write` (all verification checks run automatically right after your `edit` calls).',
+                    '1. Call the `edit` tool directly (emit ALL needed `edit` calls in this single response — one per root cause/migration site) using exact verbatim `old_string` copied from the files below.'
+                      + (purpose === 'offload-refactor-migrate'
+                        ? ' If NO files in this batch require edits, do NOT call any tool — reply ONLY with `{"analysis":"No applicable edits needed in this batch.","edits":[]}`.'
+                        : ''),
+                    '2. All files below are ALREADY read and observed for you — do NOT call `read` before calling `edit`, and NEVER call `pwsh`, `grep`, `glob`, or `write` (all verification checks run automatically after migration).',
                     '3. NEVER edit test files unless explicitly allowed below.',
-                    '4. Before the edit calls, write one bullet per changed file in the format "- `relative/path`: exact root cause and fix". Use the same path as in the edit call.',
-                    '5. Keep internal reasoning brief and direct: jump straight from each failing assertion to the exact buggy line.',
+                    '4. Before the edit calls, write one bullet per changed file in the format "- `relative/path`: exact change applied". Use the same path as in the edit call.',
+                    '5. Keep internal reasoning brief and direct.',
                     '',
                     request.prompt,
                   ].join('\n')
@@ -242,11 +248,25 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
           return { text: first.text, model: `${route.provider}/${model}`, ...(first.usage ? { usage: first.usage } : {}) }
         }
 
-        // KV-cache-preserving continuation: if the model reflexively called `read`/`grep`/`pwsh`
-        // instead of `edit`, reject those tool calls in-thread so 100% of parentPrefix + file prompt
-        // stays in Prefix KV Cache (~80 uncached input tokens) and stays in native `edit` mode!
+        // Fast no-op path for migrations: if model emitted 0 tool calls and explicitly stated
+        // no edits are needed in this batch, return empty edits immediately with 0 extra LLM calls!
         let totalUsage = first.usage
         const nonEditCalls = first.blocks.filter((b): b is ToolCallBlock => b.type === 'tool-call')
+        if (
+          purpose === 'offload-refactor-migrate'
+          && nonEditCalls.length === 0
+          && /\b(?:no (?:applicable )?(?:edits?|changes?|migrations?|occurrences?)|nothing to (?:change|edit|migrate)|already migrated|none of the files)\b/i.test(first.text)
+        ) {
+          return {
+            text: JSON.stringify({ analysis: first.text.slice(0, 240) || 'No applicable edits needed in this batch.', edits: [] }),
+            model: `${route.provider}/${model}`,
+            ...(totalUsage ? { usage: totalUsage } : {}),
+          }
+        }
+
+        // KV-cache-preserving continuation: if the model reflexively called `read`/`grep`/`pwsh`
+        // instead of `edit` (or wrote plain prose without calling `edit`), continue in-thread so
+        // 100% of parentPrefix + file prompt stays in Prefix KV Cache (~80 uncached tokens)!
         if (hasNativeEditTool && nonEditCalls.length > 0) {
           const assistantMsg = createAssistantMessage({
             source: { provider: route.provider, model },
@@ -259,7 +279,7 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
               content: [
                 {
                   type: 'text',
-                  text: `[offload_fix_loop] Tool \`${call.name}\` is disabled in DIRECT EDIT MODE — all required files are ALREADY read and provided verbatim above. Do NOT call \`read\`, \`grep\`, \`glob\`, or \`pwsh\`. Emit ONLY \`edit\` tool call(s) now (preceded by your 1-line-per-file bullet summary).`,
+                  text: `[${purpose === 'offload-refactor-migrate' ? 'offload_refactor_migrate' : 'offload_fix_loop'}] Tool \`${call.name}\` is disabled in DIRECT EDIT MODE — all required files are ALREADY read and provided verbatim above. Do NOT call \`read\`, \`grep\`, \`glob\`, or \`pwsh\`. Emit ONLY \`edit\` tool call(s) now (preceded by your 1-line-per-file bullet summary).`,
                 },
               ],
             }),
@@ -267,6 +287,35 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
           const retry = await consumeDshStream(llm, {
             ...inheritedOptions,
             messages: [...inheritedOptions.messages, assistantMsg, ...rejectMsgs],
+          })
+          totalUsage = addTokenUsage(totalUsage, retry.usage)
+
+          const retryEdits = rescueEditToolCallsAsJson(retry.blocks, retry.text)
+          if (retryEdits) {
+            return { text: retryEdits, model: `${route.provider}/${model}`, ...(totalUsage ? { usage: totalUsage } : {}) }
+          }
+          if (retry.text.includes('{') && retry.text.includes('}')) {
+            return { text: retry.text, model: `${route.provider}/${model}`, ...(totalUsage ? { usage: totalUsage } : {}) }
+          }
+        } else if (hasNativeEditTool && nonEditCalls.length === 0) {
+          const assistantMsg = createAssistantMessage({
+            source: { provider: route.provider, model },
+            content: first.blocks,
+          })
+          const nudgeMsg = createUserMessage({
+            source: { kind: 'user' },
+            content: [
+              {
+                type: 'text',
+                text: purpose === 'offload-refactor-migrate'
+                  ? '[offload_refactor_migrate] Emit ONLY `edit` tool call(s) now for the files above, or reply with `{"analysis":"No applicable edits needed.","edits":[]}` if no changes are needed.'
+                  : '[offload_fix_loop] Emit ONLY `edit` tool call(s) now for the files above (no prose-only replies).',
+              },
+            ],
+          })
+          const retry = await consumeDshStream(llm, {
+            ...inheritedOptions,
+            messages: [...inheritedOptions.messages, assistantMsg, nudgeMsg],
           })
           totalUsage = addTokenUsage(totalUsage, retry.usage)
 

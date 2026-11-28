@@ -207,6 +207,8 @@ export async function applyProposedEdits(options: {
   readonly edits: readonly ProposedEdit[]
   readonly allowEditTests: boolean
   readonly signal?: AbortSignal
+  readonly resolveAllowedFile?: (resolvedPath: string) => Promise<string | undefined>
+  readonly recordOriginal?: (resolvedPath: string, original: string) => void
 }): Promise<ApplyEditsOutcome> {
   const { cwd, edits, allowEditTests, signal } = options
   const roundSnapshots = new Map<string, string>()
@@ -215,7 +217,15 @@ export async function applyProposedEdits(options: {
 
   for (const edit of edits) {
     if (signal?.aborted) break
-    const absPath = isAbsolute(edit.file) ? resolve(edit.file) : resolve(cwd, edit.file)
+    let absPath = isAbsolute(edit.file) ? resolve(edit.file) : resolve(cwd, edit.file)
+    if (options.resolveAllowedFile) {
+      const allowedPath = await options.resolveAllowedFile(absPath)
+      if (!allowedPath) {
+        rejections.push('refused edit outside the allowed files: ' + JSON.stringify(edit.file))
+        continue
+      }
+      absPath = allowedPath
+    }
     const rel = relative(cwd, absPath).replace(/\\/g, '/')
 
     if (rel.startsWith('..') || isAbsolute(rel) || /(?:^|\/)(?:node_modules|\.git)\//.test(rel)) {
@@ -287,6 +297,12 @@ export async function applyProposedEdits(options: {
       const finalRaw = entry.hadCrlf ? entry.text.replace(/\n/g, '\r\n') : entry.text
       if (finalRaw === entry.original) continue
       signal?.throwIfAborted()
+      if (options.resolveAllowedFile && await options.resolveAllowedFile(absPath) !== absPath) {
+        rejections.push(`refused write outside the allowed files: "${entry.rel}"`)
+        continue
+      }
+      signal?.throwIfAborted()
+      options.recordOriginal?.(absPath, entry.original)
       roundSnapshots.set(absPath, entry.original)
       await writeFile(absPath, finalRaw, { encoding: 'utf8', signal })
       touchedFiles.push({

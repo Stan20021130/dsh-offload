@@ -4,7 +4,7 @@ import { END, StateGraph, type CompiledGraph } from '../../engine/index.js'
 import type { OffloadLlmClient } from '../../llm/client.js'
 import { cleanBuildLog } from '../triage/cleaner.js'
 import { parseAndClusterErrors } from '../triage/parsers.js'
-import { buildUnifiedDiffsForFiles, runChecksSequentially } from './checks.js'
+import { buildUnifiedDiffsForFiles, runChecksSequentially, verificationImproved } from './checks.js'
 import { formatFixLoopReport } from './formatter.js'
 import { localizeFailures } from './localize.js'
 import { applyProposedEdits, generateFixPatch, restoreSnapshots, type ApplyEditsOutcome } from './patch.js'
@@ -19,19 +19,6 @@ const DEFAULT_CHECK_ESTIMATE_MS = 5_000
 export interface FixLoopGraphDeps {
   readonly config: ResolvedOffloadConfig
   readonly llmClient: OffloadLlmClient
-}
-
-type CheckRun = Awaited<ReturnType<typeof runChecksSequentially>>
-
-function verificationImproved(run: CheckRun, state: Readonly<FixLoopState>): boolean {
-  if (run.allPassed) return true
-  return run.complete && run.results.length === state.checkResults.length
-    && run.totalFailureScore < state.currentFailureScore
-    && run.results.every((result, index) => {
-      const before = state.checkResults[index]
-      return before?.command === result.command
-        && (result.passed || (!before.passed && !before.outputTruncated && !result.outputTruncated))
-    })
 }
 
 function keepEdits(state: Readonly<FixLoopState>, applied: ApplyEditsOutcome) {

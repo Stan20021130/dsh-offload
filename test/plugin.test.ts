@@ -140,13 +140,93 @@ describe('dsh-offload v0.3 Cordis + DSH ToolsService integration', () => {
     expect(observed).toHaveLength(1)
     expect(observed[0]?.version).toBe('cas-v2')
 
-    // Confirm static boot-time systemPrompt section was registered and disposes cleanly
+    // Confirm static boot-time systemPrompt sections were registered and dispose cleanly
     expect(promptSections.some((s) => s.name === 'tool:offload_fix_loop' && s.interpolate === false && !s.disposed)).toBe(true)
+    expect(promptSections.some((s) => s.name === 'tool:offload_refactor_migrate' && s.interpolate === false && !s.disposed)).toBe(true)
+    expect(ctx.tools.get('offload_refactor_migrate')).toBeDefined()
 
-    // Clean Cordis disposal removes tool and static prompt section
+    // Clean Cordis disposal removes both tools and static prompt sections
     await fiber.dispose()
     expect(ctx.tools.get('offload_fix_loop')).toBeUndefined()
+    expect(ctx.tools.get('offload_refactor_migrate')).toBeUndefined()
     expect(promptSections.every((s) => s.disposed)).toBe(true)
+  })
+
+  it.each([true, false])('runs migration through ToolsService and gates the completion notice (resolved=%s)', async (resolved) => {
+    await writeFile(join(workDir, 'a.mjs'), 'export const a = oldCall(1)\n')
+    await writeFile(join(workDir, 'b.mjs'), 'export const b = oldCall(2)\n')
+    if (!resolved) await writeFile(join(workDir, 'c.mjs'), 'export const c = oldCall(3)\n')
+    await writeFile(
+      join(workDir, 'check.mjs'),
+      'import { readFileSync } from "node:fs"\nfor (const f of ["a.mjs", "b.mjs"]) { if (readFileSync(f, "utf8").includes("oldCall(")) process.exit(1) }\nconsole.log("Tests  2 passed (2)")\n',
+    )
+
+    const capturedLlmOpts: Array<Record<string, unknown>> = []
+    ctx.provide('llm' as never)
+    ;(ctx as unknown as { set(k: string, v: unknown): void }).set('llm', {
+      listProviders: () => [{ id: 'deepseek-official', name: 'DeepSeek' }],
+      async *stream(opts: Record<string, unknown>) {
+        capturedLlmOpts.push(opts)
+        const json = JSON.stringify({
+          analysis: 'Migrated a.mjs and b.mjs to newCall.',
+          edits: [
+            { file: 'a.mjs', old_string: 'oldCall(1)', new_string: 'newCall(1)', reason: 'Migrate a' },
+            { file: 'b.mjs', old_string: 'oldCall(2)', new_string: 'newCall(2)', reason: 'Migrate b' },
+          ],
+        })
+        yield { type: 'text-delta', index: 0, text: json }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    } as unknown as LlmRuntime)
+
+    const observed: string[] = []
+    ctx.provide('fs' as never)
+    ;(ctx as unknown as { set(k: string, v: unknown): void }).set('fs', {
+      resolve: async (p: string) => ({ targetKey: p, displayPath: p }),
+      stat: async () => ({ type: 'file', version: 'cas-m1' }),
+    })
+    ;(ctx as unknown as { on(e: string, cb: (t: { targetKey: string }, obs: { kind: string }) => void): void }).on(
+      'fs/observed',
+      (t, obs) => {
+        if (obs.kind === 'present') observed.push(t.targetKey)
+      },
+    )
+
+    ctx.plugin(dshOffload, {})
+    const pipeline = new ToolExecutionPipeline(ctx)
+    const res = await runTool(
+      pipeline,
+      'offload_refactor_migrate',
+      {
+        cwd: workDir,
+        rule: 'Replace oldCall(x) with newCall(x)',
+        pattern: 'oldCall\\(',
+        excludeFiles: ['check.mjs'],
+        commands: ['node check.mjs'],
+      },
+      'call-mig-1',
+    )
+
+    expect(res.isError).toBe(false)
+    const text = res.content[0]?.type === 'text' ? res.content[0].text : ''
+    expect(text).toContain(resolved ? '[Offload Refactor Migrate] RESOLVED' : '[Offload Refactor Migrate] PARTIAL / UNRESOLVED')
+    expect(text).toContain(resolved ? '0 matches remaining' : '1 match(es) remaining')
+    expect(text).toContain('2/2 CAS observations confirmed')
+    expect(text).toContain('all modified files are already observed')
+    if (resolved) {
+      expect(res.additionalContexts?.[0]?.content[0]).toMatchObject({
+        type: 'text',
+        text: expect.stringContaining('final verification for its listed commands'),
+      })
+    } else {
+      expect(res.additionalContexts?.[0]).toBeUndefined()
+    }
+    expect(observed).toHaveLength(2)
+    expect(capturedLlmOpts).toHaveLength(1)
+    expect(capturedLlmOpts[0]?.['purpose']).toBe('offload-refactor-migrate')
+    expect(capturedLlmOpts[0]?.['model']).toBe('deepseek-flash')
+    expect(capturedLlmOpts[0]?.['reasoningEffort']).toBe('low')
+    expect(capturedLlmOpts[0]?.['maxTokens']).toBeUndefined()
   })
 
   it('resolves unified DeepSeek-V4.1-Flash config for both DSH providers and HTTP endpoints', () => {

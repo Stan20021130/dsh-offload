@@ -238,6 +238,23 @@ export async function runChecksSequentially(
   return { results, complete, allPassed, totalFailureScore, reusedCachedFailures }
 }
 
+export function verificationImproved(
+  run: Awaited<ReturnType<typeof runChecksSequentially>>,
+  previous: {
+    readonly checkResults: readonly CheckCommandResult[]
+    readonly currentFailureScore: number
+  },
+): boolean {
+  if (run.allPassed) return true
+  return run.complete && run.results.length === previous.checkResults.length
+    && run.totalFailureScore < previous.currentFailureScore
+    && run.results.every((result, index) => {
+      const before = previous.checkResults[index]
+      return before?.command === result.command
+        && (result.passed || (!before.passed && !before.outputTruncated && !result.outputTruncated))
+    })
+}
+
 interface DiffOp {
   readonly kind: 'equal' | 'del' | 'add'
   readonly line: string

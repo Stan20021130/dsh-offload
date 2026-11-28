@@ -18,7 +18,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 const SHELL_TOOL_NAMES = new Set(['pwsh', 'bash', 'sh', 'shell', 'exec', 'terminal', 'run_command'])
-const MUTATING_TOOL_NAMES = new Set(['edit', 'write', 'offload_fix_loop', 'patch', 'apply_patch'])
+const MUTATING_TOOL_NAMES = new Set(['edit', 'write', 'offload_fix_loop', 'offload_refactor_migrate', 'patch', 'apply_patch'])
 const FRESH_CHECK_TTL_MS = 60_000
 
 const VERIFICATION_CMD_RE =
@@ -193,7 +193,7 @@ export function registerFailingCheckRouter(ctx: Context, cache?: RecentFailedChe
     // Any file-mutating tool immediately invalidates cached check failures for this session
     if (MUTATING_TOOL_NAMES.has(exec.name)) {
       cache?.invalidate(sessionKey)
-      if (exec.name === 'offload_fix_loop' && decision.kind === 'accept' && !result.isError) {
+      if ((exec.name === 'offload_fix_loop' || exec.name === 'offload_refactor_migrate') && decision.kind === 'accept' && !result.isError) {
         const value = decision.value ?? result.value
         if (value && typeof value === 'object' && !Array.isArray(value) && value['resolved'] === true) {
           const notice = createUserMessage({

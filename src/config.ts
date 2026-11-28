@@ -43,6 +43,24 @@ export interface OffloadFixLoopConfig {
   inheritParentContext?: boolean
 }
 
+/** Settings for the sequential transactional `offload_refactor_migrate` StateGraph. */
+export interface OffloadMigrateConfig {
+  /** Maximum target files per sequential migration batch (default: 4). */
+  batchMaxFiles?: number
+  /** Maximum total source characters per sequential migration batch (default: 26000). */
+  batchMaxChars?: number
+  /** Maximum in-graph fix-loop healing rounds after migration batches complete (default: 2). */
+  maxHealIterations?: number
+  /** Per-verification-command timeout in ms (default: 120000). */
+  checkTimeoutMs?: number
+  /** Per-batch Flash timeout in ms (default: 65000). */
+  llmTimeoutMs?: number
+  /** Overall deadline for an `offload_refactor_migrate` run in ms (default: 240000). */
+  timeoutMs?: number
+  /** Inherit parent DSH session prefix (read-only) for full context + Prefix KV Cache hits (default: true). */
+  inheritParentContext?: boolean
+}
+
 /** Top-level Cordis plugin configuration for `dsh-offload`. */
 export interface OffloadPluginConfig {
   /** Register offload tools onto DSH `ctx.tools` (default: true). */
@@ -53,6 +71,8 @@ export interface OffloadPluginConfig {
   llm?: OffloadLlmConfig
   /** Settings for `offload_fix_loop`. */
   fixLoop?: OffloadFixLoopConfig
+  /** Settings for `offload_refactor_migrate`. */
+  migrate?: OffloadMigrateConfig
 }
 
 /** Fully resolved runtime configuration with validated defaults. */
@@ -71,6 +91,15 @@ export interface ResolvedOffloadConfig {
   }
   readonly fixLoop: {
     readonly maxIterations: number
+    readonly checkTimeoutMs: number
+    readonly llmTimeoutMs: number
+    readonly timeoutMs: number
+    readonly inheritParentContext: boolean
+  }
+  readonly migrate: {
+    readonly batchMaxFiles: number
+    readonly batchMaxChars: number
+    readonly maxHealIterations: number
     readonly checkTimeoutMs: number
     readonly llmTimeoutMs: number
     readonly timeoutMs: number
@@ -106,12 +135,21 @@ export function resolveOffloadConfig(input: OffloadPluginConfig = {}): ResolvedO
       timeoutMs: Math.max(15_000, input.fixLoop?.timeoutMs ?? 240_000),
       inheritParentContext: input.fixLoop?.inheritParentContext ?? true,
     },
+    migrate: {
+      batchMaxFiles: Math.max(1, Math.min(6, input.migrate?.batchMaxFiles ?? 4)),
+      batchMaxChars: Math.max(8_000, Math.min(44_000, input.migrate?.batchMaxChars ?? 34_000)),
+      maxHealIterations: Math.max(0, Math.min(4, input.migrate?.maxHealIterations ?? 2)),
+      checkTimeoutMs: Math.max(5000, input.migrate?.checkTimeoutMs ?? 120_000),
+      llmTimeoutMs: Math.max(5000, input.migrate?.llmTimeoutMs ?? 65_000),
+      timeoutMs: Math.max(15_000, input.migrate?.timeoutMs ?? 240_000),
+      inheritParentContext: input.migrate?.inheritParentContext ?? true,
+    },
   }
 }
 
 /** Runtime configuration schema exported for Cordis / DSH settings validation. */
 export const ConfigSchema: z<OffloadPluginConfig> = z.object({
-  registerTools: z.boolean().default(true).description('Register LLM-powered offload tools (offload_fix_loop).'),
+  registerTools: z.boolean().default(true).description('Register LLM-powered offload tools (offload_fix_loop, offload_refactor_migrate).'),
   showStats: z.boolean().default(true).description('Append compact execution telemetry to offload reports.'),
   llm: z.object({
     provider: z.string().description('Optional DSH provider route override for DeepSeek-V4.1-Flash.'),
@@ -129,4 +167,13 @@ export const ConfigSchema: z<OffloadPluginConfig> = z.object({
     timeoutMs: z.number().default(240_000).description('Overall timeout for one offload_fix_loop run (ms).'),
     inheritParentContext: z.boolean().default(true).description('Inherit read-only parent DSH session prefix for full context and Prefix KV Cache hits.'),
   }).description('Settings for the sequential transactional offload_fix_loop StateGraph.'),
+  migrate: z.object({
+    batchMaxFiles: z.number().default(4).description('Maximum target files migrated per sequential batch.'),
+    batchMaxChars: z.number().default(26_000).description('Maximum source characters per sequential batch.'),
+    maxHealIterations: z.number().default(2).description('Maximum in-graph fix-loop healing rounds after migration batches.'),
+    checkTimeoutMs: z.number().default(120_000).description('Timeout per verification command (ms).'),
+    llmTimeoutMs: z.number().default(65_000).description('Timeout per Flash migration batch call (ms).'),
+    timeoutMs: z.number().default(240_000).description('Overall timeout for one offload_refactor_migrate run (ms).'),
+    inheritParentContext: z.boolean().default(true).description('Inherit read-only parent DSH session prefix for full context and Prefix KV Cache hits.'),
+  }).description('Settings for the sequential transactional offload_refactor_migrate StateGraph.'),
 })

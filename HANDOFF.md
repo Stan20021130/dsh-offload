@@ -1,8 +1,10 @@
-# `dsh-offload` 项目交接文档（v0.3.1）
+# `dsh-offload` 项目交接文档（v0.4.0）
 
 > **交接日期**：2026-11-28  
 > **工作区路径**：`f:\plug`（Git 仓库已初始化，`cordis.patch.yml` 已清理无秘钥，本地网关配置已隔离至 `.gitignore` 忽略的 `cordis.patch.local.yml`）  
-> **当前状态**：`offload_fix_loop` v0.3.1 核心架构、事务一致性加固、薄 Barrel 降权与 KV Cache 原地续聊全部完成；`pnpm run typecheck`、`pnpm test`（**4 文件 / 35/35 通过**）、`pnpm run build` 均退出码 `0`；在真实 Hono 仓库同环境 `verify-retained.mjs` 上实现 **`N=1 / 2 / 3 / 6 / 10` 全线 5 战全胜**（耗时 `-23% ~ -51%`、真实费用 `-26% ~ -47%`、主会话污染 `-84% ~ -90%`，全部稳定 **3 步收工**）。
+> **当前状态**：`offload_fix_loop` 与 `offload_refactor_migrate` 已落地并完成加固，本地验收全部通过（`pnpm run typecheck`、`pnpm test` **5 文件 / 52 项通过**、`pnpm run build`），且已完成加固后真机 Hono A/B 全套回归：
+> - **`offload_fix_loop`**：`N=1 / 2 / 3 / 6 / 10` 全线 **5 战全胜**（耗时 `-23% ~ -51%`、合并费用 `-26% ~ -47%`、主会话污染 `-84% ~ -90%`，全部稳定 **3 步**、0 复检）。
+> - **`offload_refactor_migrate`**：加固后 `M1`（8 文件）、`M2`（12 文件）、`M4`（8 文件 + 同文件脏改动保留 + 迁移后主 Agent 紧接二次 `edit`）三组全胜（耗时 `-11.3% ~ -44.9%`、合并费用 `-13.7% ~ -24.3%`、主污染 `-71.4% ~ -90.9%`，全绿零残留、`8/8` CAS 同步确认）；`M3` 为单文件负对照，两组均未触发迁移工具。
 
 ---
 
@@ -38,13 +40,13 @@
 ### 目录结构
 ```text
 f:\plug\
-├── package.json                    # dsh-offload@0.3.1, exports: ., ./engine, ./fix-loop
+├── package.json                    # dsh-offload@0.4.0, exports: ., ./engine, ./fix-loop, ./migrate
 ├── cordis.patch.yml                # 干净的 DSH bundle patch（无秘钥）
-├── README.md                       # 对外使用说明（v0.3.1）
+├── README.md                       # 对外使用说明（v0.4.0）
 ├── HANDOFF.md                      # 本文档
 ├── src\
-│   ├── index.ts                    # Cordis 插件入口（注册工具、路由器、静态 systemPrompt section）
-│   ├── config.ts                   # Schema、默认值与配置解析
+│   ├── index.ts                    # Cordis 插件入口（注册双工具、路由器、静态 systemPrompt sections）
+│   ├── config.ts                   # Schema、默认值与配置解析（fixLoop + migrate）
 │   ├── engine\
 │   │   ├── types.ts                # 零依赖 StateGraph 类型定义
 │   │   ├── graph.ts                # 严格顺序状态图执行引擎（超时、Abort、步数上限、trace）
@@ -54,27 +56,36 @@ f:\plug\
 │   │   ├── fs-observe.ts           # DSH ctx.fs.resolve/stat + emit('fs/observed') CAS 同步桥
 │   │   └── failure-router.ts       # tools/post-execute 路由器 + RecentFailedCheckCache + S3 防抖 + resolved 提示
 │   ├── llm\
-│   │   └── client.ts               # DSH 原生流式客户端（原生 edit 拦截 + KV Cache 原地续聊兜底）+ HTTP SSE 客户端
+│   │   └── client.ts               # DSH 原生流式客户端（原生 edit 拦截 + 空编辑速返 + KV 原地续聊）+ HTTP SSE 客户端
 │   ├── tools\
-│   │   └── offload-fix-loop.ts     # 注册给主 Agent 的 offload_fix_loop 工具定义与执行胶水
+│   │   ├── offload-fix-loop.ts     # 注册给主 Agent 的 offload_fix_loop 工具定义与执行胶水
+│   │   └── offload-refactor-migrate.ts # 注册给主 Agent 的 offload_refactor_migrate 工具定义与执行胶水
 │   └── graphs\
 │       ├── triage\
 │       │   ├── cleaner.ts          # ANSI/进度条/冗余堆栈清洗器
 │       │   ├── parsers.ts          # 多语言错误解析与聚类（TS/Vitest/Jest/ESLint/Pytest/Unittest/Go/Rust/Java）
 │       │   └── types.ts
-│       └── fix-loop\
-│           ├── types.ts            # FixLoopState / FocusedModuleTask / CheckCommandResult
-│           ├── checks.ts           # 顺序命令执行、120 行回执提取、错误计分、纯 TS LCS 快照 Diff
-│           ├── localize.ts         # 分层定位器、薄 Barrel 穿透提权并降权、符号锚定/重试扩窗、单测快验命令合成
-│           ├── patch.ts            # O(1) 固定窗口 Prompt 构建（含已保留文件与回滚思路反馈）、唯一替换与快照回滚
-│           ├── formatter.ts        # 主 Agent 验收报告（先列实际执行回执，再列逐文件根因、观察状态与快照 Diff）
-│           ├── graph.ts            # 核心循环状态图（两段式调度 + 隔离/整轮回滚 + 中断恢复 + 预算收尾）
+│       ├── fix-loop\
+│       │   ├── types.ts            # FixLoopState / FocusedModuleTask / CheckCommandResult
+│       │   ├── checks.ts           # 顺序命令执行、120 行回执提取、错误计分、纯 TS LCS 快照 Diff
+│       │   ├── localize.ts         # 分层定位器、薄 Barrel 穿透提权并降权、符号锚定/重试扩窗、单测快验命令合成
+│       │   ├── patch.ts            # O(1) 固定窗口 Prompt 构建（含已保留文件与回滚思路反馈）、唯一替换与快照回滚
+│       │   ├── formatter.ts        # 主 Agent 验收报告（先列实际执行回执，再列逐文件根因、观察状态与快照 Diff）
+│       │   ├── graph.ts            # 核心循环状态图（两段式调度 + 隔离/整轮回滚 + 中断恢复 + 预算收尾）
+│       │   └── index.ts
+│       └── migrate\
+│           ├── types.ts            # MigrateInput / MigrateBatch / MigrateState / MigrateStats
+│           ├── discover.ts         # 0-Token 全量目标发现（files/pattern/symbols/scopeHints/excludeFiles）+ 4文件分批 + 残留计数
+│           ├── prompts.ts          # O(1) 单批迁移 Prompt 构建与补丁 JSON 解析
+│           ├── formatter.ts        # 主 Agent 迁移回执（验证回执 + 逐文件变更 + 残留计数 + 全量快照 Diff）
+│           ├── graph.ts            # 顺序批改 StateGraph（discover -> migrate_batch* -> verify_all -> heal_step* -> finalize）
 │           └── index.ts
 └── test\
     ├── engine.test.ts              # 5 tests
     ├── parsers.test.ts             # 11 tests
-    ├── plugin.test.ts              # 6 tests（含路由器、S3 防抖、resolved 提示、父前缀继承 + edit 拦截 + KV 原地续聊）
-    └── fix-loop.test.ts            # 13 tests（含回滚、中断恢复、重试扩窗、薄 Barrel 降权、Focused 隔离回滚、4+ 小批量）
+    ├── plugin.test.ts              # 7 tests（含双工具注册、路由器、S3 防抖、resolved 提示、父前缀继承 + KV 原地续聊）
+    ├── fix-loop.test.ts            # 13 tests（含回滚、中断恢复、重试扩窗、薄 Barrel 降权、Focused 隔离回滚、4+ 小批量）
+    └── migrate.test.ts             # 3 tests（含 0-Token 发现/excludeFiles/4文件分批、6文件2批+图内自愈+0残留、原子整单回滚）
 ```
 
 ---
@@ -154,7 +165,20 @@ flowchart TD
 > - **S4（不可修复的 `assertEqual(1, 2)` 且 `allowEditTests=false`）**：2 轮 / 4.4s 干净早停，0 测试文件被改，实现文件 100% 零残留回滚。
 > - **S5（40 行迷你 Python `unittest`）**：`21.7s / ¥0.0082` vs 裸跑 `21.6s / ¥0.0074`（小项目盈亏平衡点）。
 
-### 4.2 已经证伪的负收益实验（接手人请勿重复踩坑！）
+### 4.2 `offload_refactor_migrate` 实测汇总（`v0.4.0` 同环境 `run-migrate-ab.mjs` 代理抓包实测：`bare` vs `offload`）
+
+真实 Hono 语义迁移任务：将 `new HTTPException(status, options)` 迁移为单参数对象工厂 `createHTTPException({ status, ...options })`（需跨多行合并位置参数并按类型注解保留 `import type { HTTPException }` 或清理无用值导入，随后跑 `pnpm exec tsc --noEmit` + 全套相关 Vitest + 残留清零检查）：
+
+| 任务 | 场景说明 | Bare 裸跑（耗时 / 步数 / 主污染 / 费用） | Offload 卸载（耗时 / 步数 / 主污染 / 费用） | 相对 Bare |
+| :--- | :--- | :--- | :--- | :--- |
+| **M1** | 8 个 middleware 文件（加固后复测） | 85.6s / 15步 (34工具) / 51.8KB / ¥0.04856 | **47.2s** (子18.0s, 2批) / **2步** (1工具) / **8.2KB** / **¥0.04190** | **快 44.9%，省钱 13.7%，主污染 -84.2%** |
+| **M2** | 全 `src/` 12 文件（跨 4 子系统，加固后复测） | 72.1s / 13步 (54工具) / 89.7KB / ¥0.07334 | **59.5s** (子23.0s, 3批) / **2步** (1工具) / **8.2KB** / **¥0.05551** | **快 17.5%，省钱 24.3%，主污染 -90.9%** |
+| **M3** | 负对照：显式单文件 `body-limit/index.ts` | 25.2s / 5步 / 12.1KB / ¥0.01059 | **22.4s** / **5步** / **8.1KB** / **¥0.00865** | **两组均未触发迁移工具（0 误触发）** |
+| **M4** | 深度交接：8 文件迁移 + 同文件脏改动保留 + 迁移后主 Agent 紧接二次 `edit` | 78.1s / 16步 (48工具) / 76.1KB / ¥0.06165 | **69.3s** (子图22.6s) / **8步** (11工具) / **21.8KB** / **¥0.05032** | **快 11.3%，省钱 18.4%，主污染 -71.4%，8/8 CAS 确认，脏改动完整保留且不混入快照 Diff** |
+
+> M1 与 M2 均实现 **`tsc=true`、`vitest=true`、`residual=0`、`testsUntouched=true`、`postResolvedTools=0`、`redundantChecks=0`**；M4 紧接二次 `edit` 前主 Agent 补了 1 次 `read` 核对同文件原有未提交代码，随后 `edit` 与校验一次通过无版本冲突。
+
+### 4.3 已经证伪的负收益实验（接手人请勿重复踩坑！）
 
 | 已证伪假设 | 实测结果 | 根因结论 |
 | :--- | :--- | :--- |
@@ -193,6 +217,6 @@ pnpm run typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }; if ($LASTEXITCODE -e
 ### 下一步候选方向（均符合“强串行外部反馈循环 / 脏活麻烦活”胜负铁律）
 > 经验铁律：**凡主 Agent 能 1 步并行 `grep`/`read` 搞定的纯读任务一律不做；只做“必须多轮串行执行外部工具 + 噪音大 + 需事务清理/回滚”的重活，且先建真机 A/B，打不赢就砍。**
 
-1. **`offload_live_server_verify`（优先级最高，与 `fix_loop` 零重叠）**：本地服务空闲端口拉起 → 等 ready → 跑真实 HTTP/CLI 探针矩阵 → 抓服务端报错堆栈原生 `edit` 修复并重启复测 → `finally` 100% 杀干净进程树不留僵尸端口。
+1. **`offload_live_server_verify`（优先级最高，与现有双工具零重叠）**：本地服务空闲端口拉起 → 等 ready → 跑真实 HTTP/CLI 探针矩阵 → 抓服务端报错堆栈原生 `edit` 修复并重启复测 → `finally` 100% 杀干净进程树不留僵尸端口。
 2. **`offload_repro_and_fix`（补齐 `fix_loop` “尚无失败单测”前段空白）**：无现成红灯或偶发 Flaky 竞态 Bug → 在隔离快照内构造最小复现脚本 / 循环 N 次压测抓出红灯 → 转入 `fix_loop` 修复 → 连跑 N 次稳定全绿 → 自动擦净全部临时脚本与日志探针。
-3. **`offload_refactor_migrate`（复用度最高）**：跨 5–20 个文件的语义/API 契约迁移（4 文件有界批改 + 图内直连 `fix_loop` 兜底 + 整单原子快照回滚）。
+3. **`offload_refactor_migrate`（v0.4.0）** 支持跨文件语义/API 契约迁移、图内自愈和失败回滚。`RESOLVED` 需要迁移覆盖完整、验证命令全部通过，并在提供 `pattern` 时确认范围内零残留。
