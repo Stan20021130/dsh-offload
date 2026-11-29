@@ -203,6 +203,55 @@ function parseVitestJest(lines: readonly string[]): ParsedError[] {
   return results
 }
 
+function parsePlaywright(lines: readonly string[]): ParsedError[] {
+  const results: ParsedError[] = []
+  const header = /^\s*\d+\)\s+(.+)$/
+  for (const [order, line] of lines.entries()) {
+    const testName = header.exec(line)?.[1]
+    if (!testName) continue
+    const parts = testName.split(/\s+›\s+/)
+    const location = parts.map((part) => /^(.+\.[cm]?[jt]sx?):(\d+):(\d+)$/.exec(part)).find(Boolean)
+    if (!location?.[1] || parts.length < 2) continue
+    const block = [line.trim()]
+    for (const detail of lines.slice(order + 1, order + 26)) {
+      if (header.test(detail)) break
+      block.push(detail)
+    }
+    const message = block.find((detail) => /^\s*(?:Error:\s*expect\(|AssertionError\b)/.test(detail))?.trim()
+    if (!message) continue
+    results.push({
+      toolchain: 'playwright', category: 'test-assertion', message, testName,
+      location: { file: normalizePath(location[1]), line: Number(location[2]), column: Number(location[3]) },
+      excerpt: block.join('\n').trim(), priority: priorityForCategory('test-assertion'), order,
+    })
+  }
+  return results
+}
+
+function parseNodeTap(lines: readonly string[]): ParsedError[] {
+  const results: ParsedError[] = []
+  const header = /^\s*(?:not )?ok\s+\d+\s+-\s+/
+  for (const [order, line] of lines.entries()) {
+    const testName = /^\s*not ok\s+\d+\s+-\s+(.+)$/.exec(line)?.[1]
+    if (!testName) continue
+    const block = [line.trim()]
+    for (const detail of lines.slice(order + 1, order + 35)) {
+      if (header.test(detail) || /^\s*\.\.\.\s*$/.test(detail)) break
+      block.push(detail)
+    }
+    if (!block.some((detail) => /^\s*code:\s*['"]?ERR_ASSERTION\b/.test(detail))) continue
+    const excerpt = block.join('\n')
+    const location = /^\s*location:\s*['"]?(.+):(\d+):(\d+)['"]?\s*$/m.exec(excerpt)
+    const message = /^\s*error:\s+(.+)$/m.exec(excerpt)?.[1]?.trim() ?? testName
+    results.push({
+      toolchain: 'node-test', category: 'test-assertion', code: 'ERR_ASSERTION', message, testName,
+      ...(location?.[1] ? { location: { file: normalizePath(location[1]), line: Number(location[2]), column: Number(location[3]) } } : {}),
+      excerpt, priority: priorityForCategory('test-assertion'), order,
+    })
+  }
+  return results
+}
+
 /** 3. ESLint / Oxlint / Biome */
 function parseEslint(lines: readonly string[]): ParsedError[] {
   const results: ParsedError[] = []
@@ -678,6 +727,8 @@ export function parseAndClusterErrors(cleanedOutput: string, maxClusters = 6): P
   const specialized: ParsedError[] = [
     ...parseTypeScript(lines),
     ...parseVitestJest(lines),
+    ...parsePlaywright(lines),
+    ...parseNodeTap(lines),
     ...parseEslint(lines),
     ...parsePytestPython(lines),
     ...parseGo(lines),

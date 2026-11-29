@@ -5,6 +5,8 @@ export interface FixLoopInput {
   readonly cwd: string
   /** Verification commands to run sequentially (e.g. `["pnpm exec tsc --noEmit", "pnpm exec vitest run ..."]`). */
   readonly commands: readonly string[]
+  /** Run checks only or repair failures. Defaults to repair. */
+  readonly mode?: 'verify' | 'repair'
   /** High-level description of what needs to be fixed and any constraints. */
   readonly goal?: string
   /** Optional explicit files to prioritize as implementation context. */
@@ -21,6 +23,9 @@ export interface FixLoopInput {
 
 export interface CheckCommandResult {
   readonly command: string
+  /** Protocol result or provenance label for an earlier check. */
+  readonly observation?: string
+  readonly pending?: boolean
   readonly passed: boolean
   readonly exitCode: number | null
   readonly timedOut: boolean
@@ -89,6 +94,7 @@ export interface FixLoopStats {
   readonly resolved: boolean
   readonly iterations: number
   readonly llmCalls: number
+  readonly reusedCachedFailures: number
   readonly modifiedFiles: number
   readonly initialFailureScore: number
   readonly finalFailureScore: number
@@ -114,6 +120,7 @@ export interface FixLoopState extends Record<string, unknown> {
   readonly maxIterations: number
   readonly fullCycles: number
   readonly llmCalls: number
+  readonly reusedCachedFailures?: number
   readonly subagentUsage: LlmTokenUsage
   readonly checkResults: readonly CheckCommandResult[]
   /** Full-suite receipts observed while verifying a round that could not complete. */

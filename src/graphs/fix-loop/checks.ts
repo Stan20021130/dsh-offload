@@ -92,6 +92,7 @@ function runSingleCommand(
   cwd: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
 ): Promise<CheckCommandResult> {
   const startedAt = performance.now()
 
@@ -115,6 +116,7 @@ function runSingleCommand(
     const spawnEnv = {
       ...process.env,
       CI: process.env['CI'] ?? 'true',
+      ...env,
     }
 
     const child = usePowerShellOnWin
@@ -209,6 +211,7 @@ export async function runChecksSequentially(
   options: {
     readonly deadlineAtMs?: number
     readonly cachedFailures?: ReadonlyMap<string, CheckCommandResult>
+    readonly env?: NodeJS.ProcessEnv
   } = {},
 ): Promise<{
   readonly results: readonly CheckCommandResult[]
@@ -218,16 +221,18 @@ export async function runChecksSequentially(
   readonly reusedCachedFailures: number
 }> {
   const results: CheckCommandResult[] = []
+  const cachedFailures = options.cachedFailures && new Map(options.cachedFailures)
   let reusedCachedFailures = 0
   for (const cmd of commands) {
     const remainingMs = (options.deadlineAtMs ?? Infinity) - performance.now()
     if (signal?.aborted || remainingMs < 1) break
-    const hit = options.cachedFailures?.get(cmd)
+    const hit = cachedFailures?.get(cmd)
     if (hit && !hit.passed) {
       results.push(hit)
+      cachedFailures?.delete(cmd)
       reusedCachedFailures += 1
     } else {
-      results.push(await runSingleCommand(cmd, cwd, Math.min(checkTimeoutMs, Math.floor(remainingMs)), signal))
+      results.push(await runSingleCommand(cmd, cwd, Math.min(checkTimeoutMs, Math.floor(remainingMs)), signal, options.env))
     }
   }
 

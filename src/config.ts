@@ -61,6 +61,22 @@ export interface OffloadMigrateConfig {
   inheritParentContext?: boolean
 }
 
+/** Settings for the sequential transactional `offload_live_server_verify` StateGraph. */
+export interface OffloadLiveServerConfig {
+  /** Maximum diagnose-patch-restart-probe rounds (default: 4, max: 6). */
+  maxIterations?: number
+  /** Maximum ms to wait for local server startup readiness (default: 15000). */
+  readyTimeoutMs?: number
+  /** Default per-probe HTTP timeout in ms (default: 10000). */
+  probeTimeoutMs?: number
+  /** Per-round Flash patch timeout in ms (default: 65000). */
+  llmTimeoutMs?: number
+  /** Overall deadline for an `offload_live_server_verify` run in ms (default: 240000). */
+  timeoutMs?: number
+  /** Inherit parent DSH session prefix (read-only) for full context + Prefix KV Cache hits (default: true). */
+  inheritParentContext?: boolean
+}
+
 /** Top-level Cordis plugin configuration for `dsh-offload`. */
 export interface OffloadPluginConfig {
   /** Register offload tools onto DSH `ctx.tools` (default: true). */
@@ -73,6 +89,8 @@ export interface OffloadPluginConfig {
   fixLoop?: OffloadFixLoopConfig
   /** Settings for `offload_refactor_migrate`. */
   migrate?: OffloadMigrateConfig
+  /** Settings for `offload_live_server_verify`. */
+  liveServer?: OffloadLiveServerConfig
 }
 
 /** Fully resolved runtime configuration with validated defaults. */
@@ -101,6 +119,14 @@ export interface ResolvedOffloadConfig {
     readonly batchMaxChars: number
     readonly maxHealIterations: number
     readonly checkTimeoutMs: number
+    readonly llmTimeoutMs: number
+    readonly timeoutMs: number
+    readonly inheritParentContext: boolean
+  }
+  readonly liveServer: {
+    readonly maxIterations: number
+    readonly readyTimeoutMs: number
+    readonly probeTimeoutMs: number
     readonly llmTimeoutMs: number
     readonly timeoutMs: number
     readonly inheritParentContext: boolean
@@ -144,12 +170,20 @@ export function resolveOffloadConfig(input: OffloadPluginConfig = {}): ResolvedO
       timeoutMs: Math.max(15_000, input.migrate?.timeoutMs ?? 240_000),
       inheritParentContext: input.migrate?.inheritParentContext ?? true,
     },
+    liveServer: {
+      maxIterations: Math.max(0, Math.min(6, input.liveServer?.maxIterations ?? 4)),
+      readyTimeoutMs: Math.max(1_000, Math.min(60_000, input.liveServer?.readyTimeoutMs ?? 15_000)),
+      probeTimeoutMs: Math.max(1_000, Math.min(60_000, input.liveServer?.probeTimeoutMs ?? 10_000)),
+      llmTimeoutMs: Math.max(5_000, input.liveServer?.llmTimeoutMs ?? 65_000),
+      timeoutMs: Math.max(15_000, input.liveServer?.timeoutMs ?? 240_000),
+      inheritParentContext: input.liveServer?.inheritParentContext ?? true,
+    },
   }
 }
 
 /** Runtime configuration schema exported for Cordis / DSH settings validation. */
 export const ConfigSchema: z<OffloadPluginConfig> = z.object({
-  registerTools: z.boolean().default(true).description('Register LLM-powered offload tools (offload_fix_loop, offload_refactor_migrate).'),
+  registerTools: z.boolean().default(true).description('Register the DSH offload tools.'),
   showStats: z.boolean().default(true).description('Append compact execution telemetry to offload reports.'),
   llm: z.object({
     provider: z.string().description('Optional DSH provider route override for DeepSeek-V4.1-Flash.'),
@@ -176,4 +210,12 @@ export const ConfigSchema: z<OffloadPluginConfig> = z.object({
     timeoutMs: z.number().default(240_000).description('Overall timeout for one offload_refactor_migrate run (ms).'),
     inheritParentContext: z.boolean().default(true).description('Inherit read-only parent DSH session prefix for full context and Prefix KV Cache hits.'),
   }).description('Settings for the sequential transactional offload_refactor_migrate StateGraph.'),
+  liveServer: z.object({
+    maxIterations: z.number().default(4).description('Maximum sequential patch-restart-probe iterations.'),
+    readyTimeoutMs: z.number().default(15_000).description('Maximum time to wait for server startup readiness (ms).'),
+    probeTimeoutMs: z.number().default(10_000).description('Default per-probe HTTP timeout (ms).'),
+    llmTimeoutMs: z.number().default(65_000).description('Timeout per Flash live-server patch call (ms).'),
+    timeoutMs: z.number().default(240_000).description('Overall timeout for one offload_live_server_verify run (ms).'),
+    inheritParentContext: z.boolean().default(true).description('Inherit read-only parent DSH session prefix for full context and Prefix KV Cache hits.'),
+  }).description('Settings for the sequential transactional offload_live_server_verify StateGraph.'),
 })

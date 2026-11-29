@@ -1,7 +1,6 @@
 import type { ResolvedOffloadConfig } from '../../config.js'
 import type { GraphRunResult } from '../../engine/index.js'
-import type { OffloadLlmClient } from '../../llm/client.js'
-import { createFixLoopGraph } from './graph.js'
+import { createFixLoopGraph, type FixLoopGraphDeps } from './graph.js'
 import type { FixLoopInput, FixLoopState } from './types.js'
 
 export { buildUnifiedDiffsForFiles, countFailuresInOutput, extractVerificationReceiptLines, runChecksSequentially } from './checks.js'
@@ -29,22 +28,24 @@ export type {
 export interface RunFixLoopOptions {
   readonly input: FixLoopInput
   readonly config: ResolvedOffloadConfig
-  readonly llmClient: OffloadLlmClient
+  readonly llmClient?: FixLoopGraphDeps['llmClient']
   readonly signal?: AbortSignal
   readonly startedAtMs?: number
+  readonly verification?: FixLoopGraphDeps['verification']
 }
 
 /** Run the sequential, cyclic, transactional `offload_fix_loop` StateGraph end-to-end. */
 export async function runFixLoop(options: RunFixLoopOptions): Promise<GraphRunResult<FixLoopState>> {
   const startedAtMs = options.startedAtMs ?? performance.now()
-  const maxIterations = Math.max(
-    1,
+  const maxIterations = options.input.mode === 'verify' ? 0 : Math.max(
+    options.verification ? 0 : 1,
     Math.min(8, options.input.maxIterations ?? options.config.fixLoop.maxIterations),
   )
 
   const graph = createFixLoopGraph({
     config: options.config,
     llmClient: options.llmClient,
+    verification: options.verification,
   })
 
   const initialState: FixLoopState = {

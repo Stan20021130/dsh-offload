@@ -1,33 +1,9 @@
-import { isAbsolute, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-working-directory'
-import { DEFAULT_OFFLOAD_MODEL, type ResolvedOffloadConfig } from '../config.js'
+import type { ResolvedOffloadConfig } from '../config.js'
 import { observeFilesInSession } from '../dsh/fs-observe.js'
-import { captureParentPrefix } from '../dsh/parent-context.js'
 import { runRefactorMigrate } from '../graphs/migrate/index.js'
-import { resolveOffloadLlmClient } from '../llm/client.js'
-
-async function resolveProviderFlashModel(
-  llm: LlmRuntime | undefined,
-  provider: string | undefined,
-  parentModel: string | undefined,
-): Promise<string> {
-  if (parentModel && /flash/i.test(parentModel)) return parentModel
-  if (llm && provider && typeof llm.listModels === 'function') {
-    try {
-      const models = await llm.listModels(provider)
-      const exact = models.find((m) => m.id === DEFAULT_OFFLOAD_MODEL)
-      if (exact) return exact.id
-      const flash = models.find((m) => /flash/i.test(m.id))
-      if (flash) return flash.id
-    } catch {
-      // Fall back to default model id
-    }
-  }
-  return DEFAULT_OFFLOAD_MODEL
-}
+import { resolveOffloadToolContext } from './context.js'
 
 /**
  * DSH tool offloading cross-file (3-20+ files) semantic API/contract migrations into a
@@ -131,37 +107,9 @@ export function createOffloadRefactorMigrateTool(ctx: Context, config: ResolvedO
         throw new ToolArgsError(['`commands` must include at least one non-empty verification command'])
       }
 
-      const sessionCwd = exec.agent ? ctx.get('workingDirectory')?.get(exec.agent.session) : undefined
-      const effectiveCwd = args.cwd
-        ? (isAbsolute(args.cwd) || !sessionCwd ? args.cwd : resolve(sessionCwd, args.cwd))
-        : (sessionCwd ?? process.cwd())
-
-      const dshLlm = ctx.get('llm')
-      const parentPrefix = config.migrate.inheritParentContext ? captureParentPrefix(exec) : undefined
-      const routedHeader = exec.agent?.session.requestHeader()?.config
-      const effectiveProvider = config.llm.provider ?? parentPrefix?.provider ?? routedHeader?.provider ?? exec.agent?.options.provider
-      const effectiveFlashModel = await resolveProviderFlashModel(
-        dshLlm,
-        effectiveProvider,
-        parentPrefix?.parentModel ?? routedHeader?.model,
+      const { cwd: effectiveCwd, llmClient } = await resolveOffloadToolContext(
+        ctx, config, exec, args.cwd, 'offload-refactor-migrate', config.migrate.inheritParentContext,
       )
-
-      const llmClient = resolveOffloadLlmClient(config.llm, {
-        llm: dshLlm,
-        route: {
-          provider: effectiveProvider,
-          model: effectiveFlashModel,
-          sessionId: exec.agent?.session.id,
-          purpose: 'offload-refactor-migrate',
-          ...(parentPrefix ? { parentPrefix } : {}),
-        },
-      })
-
-      if (!llmClient) {
-        throw new Error(
-          'offload_refactor_migrate requires an LLM route (DSH `ctx.llm` provider or `llm.endpoint.baseUrl` in plugin config).',
-        )
-      }
 
       const run = await runRefactorMigrate({
         input: {

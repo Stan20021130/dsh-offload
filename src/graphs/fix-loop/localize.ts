@@ -353,11 +353,12 @@ export async function localizeFailures(options: {
   readonly checkResults: readonly CheckCommandResult[]
   readonly targetFiles?: readonly string[]
   readonly expandFiles?: readonly string[]
+  readonly resolveAllowedFile?: (path: string) => Promise<string | undefined>
   readonly signal?: AbortSignal
 }): Promise<LocalizationResult> {
   const { cwd, checkResults, targetFiles, signal } = options
   const expanded = new Set((options.expandFiles ?? []).map((file) => resolveInsideCwd(file, cwd)))
-  const failingChecks = checkResults.filter((r) => !r.passed)
+  const failingChecks = checkResults.filter((r) => !r.passed && !r.pending)
 
   // Step 1: Parse errors across all failing checks, preserving per-file breadth so no failing module is dropped!
   const allAssertions: FailingAssertionItem[] = []
@@ -580,6 +581,11 @@ export async function localizeFailures(options: {
   }
 
   // Step 5: Shared helper to load a localized implementation file verbatim or with per-test symbol anchoring
+  if (options.resolveAllowedFile) {
+    for (const path of implCandidates.keys()) {
+      if (!await options.resolveAllowedFile(path)) implCandidates.delete(path)
+    }
+  }
   const globalAnchorSymbols = extractFailureAnchorSymbols(allAssertions, testContextFiles)
   const testFileByAbs = new Map(testContextFiles.map((tf) => [tf.resolvedPath, tf]))
   const rankedImpls = [...implCandidates.entries()].sort(

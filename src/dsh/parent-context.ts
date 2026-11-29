@@ -76,8 +76,8 @@ export function captureParentPrefix(exec: ToolRunContext): DshParentPrefix | und
                 {
                   type: 'text',
                   text: isSelf
-                    ? '[offload_fix_loop] Active inside isolated diagnose-patch-verify state machine.'
-                    : '[offload_fix_loop] Deferred sibling tool call.',
+                    ? `[${blk.name}] Active inside isolated diagnose-patch-verify state machine.`
+                    : `[${blk.name}] Deferred sibling tool call.`,
                 },
               ],
             }),

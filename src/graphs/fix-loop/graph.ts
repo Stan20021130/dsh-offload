@@ -16,9 +16,17 @@ const FOCUSED_LLM_TIMEOUT_MS = 40_000
 const FINALIZATION_RESERVE_MS = 15_000
 const DEFAULT_CHECK_ESTIMATE_MS = 5_000
 
+type VerificationRun = Awaited<ReturnType<typeof runChecksSequentially>> & { readonly repairableFailure?: boolean }
+
 export interface FixLoopGraphDeps {
   readonly config: ResolvedOffloadConfig
-  readonly llmClient: OffloadLlmClient
+  readonly llmClient?: OffloadLlmClient | (() => Promise<OffloadLlmClient>)
+  readonly verification?: {
+    readonly title: string
+    readonly run: (signal: AbortSignal, deadlineAtMs: number) => Promise<VerificationRun>
+    readonly resolveAllowedFile: (path: string) => Promise<string | undefined>
+    readonly recordOriginal: (path: string, original: string) => void
+  }
 }
 
 function keepEdits(state: Readonly<FixLoopState>, applied: ApplyEditsOutcome) {
@@ -74,7 +82,7 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
     signal: AbortSignal,
     commands = state.input.commands,
     cachedFailures?: ReadonlyMap<string, CheckCommandResult>,
-  ) => runChecksSequentially(commands, state.input.cwd, config.checkTimeoutMs, signal, {
+  ): Promise<VerificationRun> => deps.verification?.run(signal, workDeadline(state)) ?? runChecksSequentially(commands, state.input.cwd, config.checkTimeoutMs, signal, {
     deadlineAtMs: workDeadline(state),
     cachedFailures,
   })
@@ -99,7 +107,8 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
 
   return new StateGraph<FixLoopState>()
     .addNode('run_initial_checks', async (state, ctx) => {
-      const run = await runChecks(state, ctx.signal, state.input.commands, state.input.initialCachedChecks)
+      const cachedFailures = state.input.mode === 'verify' ? undefined : state.input.initialCachedChecks
+      const run = await runChecks(state, ctx.signal, state.input.commands, cachedFailures)
       ctx.record({
         allPassed: run.allPassed,
         failureScore: run.totalFailureScore,
@@ -107,10 +116,11 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
       })
       return {
         checkResults: run.results,
+        reusedCachedFailures: run.reusedCachedFailures,
         allPassed: run.allPassed,
         initialFailureScore: run.totalFailureScore,
         currentFailureScore: run.totalFailureScore,
-        ...(run.complete ? {} : { stopReason: incompleteReason(state) }),
+        ...(run.complete || run.repairableFailure ? {} : { stopReason: incompleteReason(state) }),
       }
     })
     .addNode('localize', async (state, ctx) => {
@@ -131,9 +141,10 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
           checkResults: state.checkResults,
           targetFiles: state.input.targetFiles,
           expandFiles,
+          resolveAllowedFile: deps.verification?.resolveAllowedFile,
           signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(remainingMs)]),
         })
-        if (state.attempts.length === 0) focusedQueue = localized.focusedModules
+        if (!deps.verification && state.attempts.length === 0) focusedQueue = localized.focusedModules
         if (nextModule) {
           const refreshed = localized.focusedModules.find((module) => module.id === nextModule.id)
           if (refreshed) focusedQueue = [{ ...refreshed, attempts: nextModule.attempts }, ...focusedQueue.slice(1)]
@@ -164,15 +175,21 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         ? estimate(state.focusedCheckResults?.at(-1))
         : state.checkResults.reduce((sum, result) => sum + estimate(result), 0)
       const capMs = active ? Math.min(FOCUSED_LLM_TIMEOUT_MS, config.llmTimeoutMs) : config.llmTimeoutMs
-      const timeoutMs = Math.min(capMs, workRemaining(state) - verifyReserveMs)
+      let timeoutMs = Math.min(capMs, workRemaining(state) - verifyReserveMs)
       if (timeoutMs < 1) return { stopReason: 'budget', proposal: undefined }
 
       const iteration = state.iteration + 1
-      const llmCalls = state.llmCalls + 1
+      let llmCalls = state.llmCalls
       try {
+        const llmClient = typeof deps.llmClient === 'function' ? await deps.llmClient() : deps.llmClient
+        ctx.signal.throwIfAborted()
+        if (!llmClient) throw new Error('Repair requires an LLM client.')
+        timeoutMs = Math.min(capMs, workRemaining(state) - verifyReserveMs)
+        if (timeoutMs < 1) return { stopReason: 'budget', proposal: undefined }
+        llmCalls += 1
         const proposal = await generateFixPatch(
           { ...state, iteration },
-          deps.llmClient,
+          llmClient,
           { timeoutMs, signal: ctx.signal },
         )
         const usage = proposal.usage
@@ -214,6 +231,8 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         edits: proposal.edits,
         allowEditTests: state.input.allowEditTests ?? false,
         signal: ctx.signal,
+        resolveAllowedFile: deps.verification?.resolveAllowedFile,
+        recordOriginal: deps.verification?.recordOriginal,
       })
       const editedFiles = applied.touchedFiles.map((file) => file.file)
       const attempt = (
@@ -242,6 +261,10 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         ctx.signal.throwIfAborted()
         if (!run.complete) {
           ctx.record({ status: 'verification-incomplete', touchedFiles: editedFiles })
+          if (run.repairableFailure) {
+            const failed = run.results.find((result) => !result.pending && !result.passed)
+            return finishAttempt(state, attempt('rolled-back', scoreBefore, failed?.rawOutput.slice(-500) || 'Service exited during verification.'))
+          }
           return finishAttempt(state, attempt('rolled-back', scoreBefore, 'Verification was interrupted.'), {
             stopReason: incompleteReason(state),
             incompleteChecks: run.results,
@@ -331,12 +354,13 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         .map((file) => file.file)
 
       const handoff = { observedFiles, unifiedDiff, diffError, stopReason }
-      const { report, stats } = formatFixLoopReport({ ...state, ...handoff }, { showStats: deps.config.showStats })
+      const { report, stats } = formatFixLoopReport({ ...state, ...handoff }, { showStats: deps.config.showStats, title: deps.verification?.title })
       ctx.record({ resolved: stats.resolved, modifiedFiles: stats.modifiedFiles, observedFiles: observedFiles.length, stopReason })
       return { ...handoff, report, stats }
     })
     .setEntryPoint('run_initial_checks')
-    .addConditionalEdge('run_initial_checks', (state) => state.allPassed || state.stopReason ? 'finalize' : 'localize')
+    .addConditionalEdge('run_initial_checks', (state) =>
+      state.allPassed || state.stopReason || state.input.mode === 'verify' || state.maxIterations === 0 ? 'finalize' : 'localize')
     .addConditionalEdge('localize', (state) => state.stopReason || workRemaining(state) < 1 ? 'finalize' : 'generate_patch')
     .addConditionalEdge('generate_patch', (state) => state.proposal ? 'apply_and_verify' : afterAttempt(state))
     .addConditionalEdge('apply_and_verify', afterAttempt)

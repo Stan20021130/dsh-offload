@@ -2,6 +2,8 @@ declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
     'offload-fix-loop': true
     'offload-refactor-migrate': true
+    'offload-live-server-verify': true
+    'offload-repro-and-fix': true
   }
 }
 
@@ -11,11 +13,13 @@ import type { ContentBlock, GenerateOptions, LlmRuntime, Message, ToolCallBlock,
 import { DEFAULT_OFFLOAD_MODEL, DEFAULT_REASONING_EFFORT, type ResolvedOffloadConfig } from '../config.js'
 import type { DshParentPrefix } from '../dsh/parent-context.js'
 
-export type OffloadLlmPurpose = 'offload-fix-loop' | 'offload-refactor-migrate'
+export type OffloadLlmPurpose = 'offload-fix-loop' | 'offload-refactor-migrate' | 'offload-live-server-verify' | 'offload-repro-and-fix'
 
 export interface LlmCompletionRequest {
   readonly system: string
   readonly prompt: string
+  /** Request a standalone structured response without inherited edit tools. */
+  readonly responseMode?: 'json'
   readonly signal?: AbortSignal
 }
 
@@ -161,6 +165,7 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
   const model = route.model ?? DEFAULT_OFFLOAD_MODEL
   const reasoningEffort = route.reasoningEffort ?? DEFAULT_REASONING_EFFORT
   const purpose: OffloadLlmPurpose = route.purpose ?? 'offload-fix-loop'
+  const toolName = purpose.replaceAll('-', '_')
   const parentPrefix = route.parentPrefix
 
   return {
@@ -178,7 +183,7 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
         ...(request.signal ? { signal: request.signal } : {}),
       })
 
-      if (parentPrefix && parentPrefix.prefixMessages.length > 0) {
+      if (request.responseMode !== 'json' && parentPrefix && parentPrefix.prefixMessages.length > 0) {
         const hasNativeEditTool = Boolean(parentPrefix.tools?.some((t) => t.name === 'edit'))
 
         // When parent already provides the RL-trained native `edit` tool, let the model emit
@@ -193,10 +198,12 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
               type: 'text',
               text: hasNativeEditTool
                 ? [
-                    `[${purpose === 'offload-refactor-migrate' ? 'offload_refactor_migrate' : 'offload_fix_loop'} — DIRECT EDIT MODE]`,
+                    `[${toolName} — DIRECT EDIT MODE]`,
                     purpose === 'offload-refactor-migrate'
                       ? 'You inherit the full parent conversation above. The migration rule and all target files for this batch are provided verbatim below.'
-                      : 'You inherit the full parent conversation above. All implicated implementation files and failing assertions are provided verbatim below.',
+                      : purpose === 'offload-live-server-verify'
+                        ? 'You inherit the full parent conversation above. Live HTTP probe and project check failures, correlated server logs, and implicated source files are provided below.'
+                        : 'You inherit the full parent conversation above. All implicated implementation files and failing assertions are provided verbatim below.',
                     'Instructions:',
                     '1. Call the `edit` tool directly (emit ALL needed `edit` calls in this single response — one per root cause/migration site) using exact verbatim `old_string` copied from the files below.'
                       + (purpose === 'offload-refactor-migrate'
@@ -279,7 +286,7 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
               content: [
                 {
                   type: 'text',
-                  text: `[${purpose === 'offload-refactor-migrate' ? 'offload_refactor_migrate' : 'offload_fix_loop'}] Tool \`${call.name}\` is disabled in DIRECT EDIT MODE — all required files are ALREADY read and provided verbatim above. Do NOT call \`read\`, \`grep\`, \`glob\`, or \`pwsh\`. Emit ONLY \`edit\` tool call(s) now (preceded by your 1-line-per-file bullet summary).`,
+                  text: `[${toolName}] Tool \`${call.name}\` is disabled in DIRECT EDIT MODE — all required files are ALREADY read and provided verbatim above. Do NOT call \`read\`, \`grep\`, \`glob\`, or \`pwsh\`. Emit ONLY \`edit\` tool call(s) now (preceded by your 1-line-per-file bullet summary).`,
                 },
               ],
             }),
@@ -309,7 +316,7 @@ export function createDshLlmClient(llm: LlmRuntime, route: DshLlmRoute): Offload
                 type: 'text',
                 text: purpose === 'offload-refactor-migrate'
                   ? '[offload_refactor_migrate] Emit ONLY `edit` tool call(s) now for the files above, or reply with `{"analysis":"No applicable edits needed.","edits":[]}` if no changes are needed.'
-                  : '[offload_fix_loop] Emit ONLY `edit` tool call(s) now for the files above (no prose-only replies).',
+                  : `[${toolName}] Emit ONLY \`edit\` tool call(s) now for the files above (no prose-only replies).`,
               },
             ],
           })

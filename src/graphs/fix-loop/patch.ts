@@ -100,7 +100,7 @@ export function buildFixPatchPrompt(state: Readonly<FixLoopState>): string {
   if (state.checkResults.length > 0) {
     append('\n## Checks')
     for (const r of state.checkResults) {
-      append(`- ${r.passed ? 'PASS' : 'FAIL'} ${r.command.slice(0, 500)}`)
+      append(`- ${r.pending ? 'PENDING' : r.passed ? 'PASS' : 'FAIL'} ${r.command.slice(0, 500)}`)
     }
   }
   return parts.join('\n')

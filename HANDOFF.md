@@ -1,10 +1,13 @@
-# `dsh-offload` 项目交接文档（v0.4.0）
+# `dsh-offload` 项目交接文档（v0.5.0）
 
-> **交接日期**：2026-11-28  
+> **交接日期** 2026-11-29
+>
 > **工作区路径**：`f:\plug`（Git 仓库已初始化，`cordis.patch.yml` 已清理无秘钥，本地网关配置已隔离至 `.gitignore` 忽略的 `cordis.patch.local.yml`）  
-> **当前状态**：`offload_fix_loop` 与 `offload_refactor_migrate` 已落地并完成加固，本地验收全部通过（`pnpm run typecheck`、`pnpm test` **5 文件 / 52 项通过**、`pnpm run build`），且已完成加固后真机 Hono A/B 全套回归：
+> **当前状态**　四个工具已通过本地验收，类型检查、测试（**7 文件 / 92 项通过**）和构建均通过。`offload_repro_and_fix` 增加了项目测试命令的捕获和重放。第 4 节记录了真机对照及本次验收。
 > - **`offload_fix_loop`**：`N=1 / 2 / 3 / 6 / 10` 全线 **5 战全胜**（耗时 `-23% ~ -51%`、合并费用 `-26% ~ -47%`、主会话污染 `-84% ~ -90%`，全部稳定 **3 步**、0 复检）。
 > - **`offload_refactor_migrate`**：加固后 `M1`（8 文件）、`M2`（12 文件）、`M4`（8 文件 + 同文件脏改动保留 + 迁移后主 Agent 紧接二次 `edit`）三组全胜（耗时 `-11.3% ~ -44.9%`、合并费用 `-13.7% ~ -24.3%`、主污染 `-71.4% ~ -90.9%`，全绿零残留、`8/8` CAS 同步确认）；`M3` 为单文件负对照，两组均未触发迁移工具。
+> - **`offload_live_server_verify`** 新增项目 smoke / Playwright 命令支持。HTTP 超时覆盖完整响应，成功回执要求托管进程退出且端口可重新绑定。第 4.3 节保留此前 `S1` / `S2` 的 HTTP 路线对照。
+> - **`offload_repro_and_fix`** 的搜索竞态真机对照全部通过独立复核。相对「主 Agent 写复现后交给 `fix_loop`」，主会话由 7 步降为 3–4 步，两轮耗时分别增加 7.2% 和 38.2%，折算费用一降一升。
 
 ---
 
@@ -125,8 +128,8 @@ flowchart TD
    - **Python 跨语言支持**：支持 `from a.b import c` / `import a.b` 的工作区根目录解析（`@pyroot:`）及 `python -m unittest` 的 `FAILED (failures=N, errors=M)` 计分。
 
 4. **无侵入路由器与防抖机制**（`src/dsh/failure-router.ts`）
-   - `tools/post-execute` 拦截失败的验证命令，保留原始输出一字不改，仅追加 `additionalContexts` 引导调用 `offload_fix_loop`。
-   - **`RecentFailedCheckCache`（60s TTL）**：复用主 Agent 刚跑失败的完整输出，省去子 Agent 首次重复跑测试（5–10s）；任何 `edit`/`write`/`offload_fix_loop` 立即失效；**显式排除带 `Select-Object`/`head`/`tail`/`grep`/`rg` 截断管道的输出**，防止漏掉前半段失败用例。
+   - `tools/post-execute` 保留原始 shell 输出，通过 `additionalContexts` 提供修复调用。项目 `check` 预设包含原命令、任务要求整套验收时，提示使用该预设。
+   - `RecentFailedCheckCache` 以会话、实际工作目录和原样命令为键保留 60 秒。只收录有真实非零退出码和完整诊断的单条命令。每份失败证据在修复的首次检查中最多复用一次。文件修改工具使会话缓存失效，同一命令的更新结果覆盖旧观察。修后检查全部实跑。
    - **S3 单文件已读防抖**：当失败数 `<= 1` 且主 Agent 在 30s 内刚 `read` 过该唯一失败文件（或其 sibling 实现）时，跳过 offload 提示，让主 Agent 直接 1 步 `edit`（消除负 ROI 边界场景）。
 
 5. **脏工作区免疫的事务与 Diff 机制**（`src/graphs/fix-loop/checks.ts`、`patch.ts`）
@@ -165,6 +168,17 @@ flowchart TD
 > - **S4（不可修复的 `assertEqual(1, 2)` 且 `allowEditTests=false`）**：2 轮 / 4.4s 干净早停，0 测试文件被改，实现文件 100% 零残留回滚。
 > - **S5（40 行迷你 Python `unittest`）**：`21.7s / ¥0.0082` vs 裸跑 `21.6s / ¥0.0074`（小项目盈亏平衡点）。
 
+#### 命名预设复用失败结果（2026-11-29）
+
+用同一个含两处错误的临时项目跑两组 DSH 真机对照，第二组交换顺序。每次先实跑 `pnpm test` 看到失败，再使用 `check` 预设修复。样例测试每次等待 1.8 秒，另外实跑 TypeScript 检查和构建。四次修复的最终三项检查和独立断言均通过。
+
+| 对照 | `pnpm test` 次数（旧 → 新） | 端到端耗时（旧 → 新） | 主 + 子合计 token（旧 → 新） | 输出 token（旧 → 新） | 折算费用（旧 → 新） |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | 3 → 2 | 48.86s → 32.44s | 39,292 → 49,324 | 798 → 851 | ¥0.00631 → ¥0.00722 |
+| 2 | 3 → 2 | 34.83s → 34.63s | 50,888 → 63,517 | 1,121 → 1,305 | ¥0.00859 → ¥0.01023 |
+
+新流程每组省去一次首次诊断的测试执行。两组新流程的主 Agent 在交给修复图前都做了更多读取和查找，合计 token 均上升。[原始计数与网关用量](C:/Users/pc/AppData/Local/Temp/dsh-preset-ab-f4764ed71c264fc195d77d56aa902633/results.jsonl)
+
 ### 4.2 `offload_refactor_migrate` 实测汇总（`v0.4.0` 同环境 `run-migrate-ab.mjs` 代理抓包实测：`bare` vs `offload`）
 
 真实 Hono 语义迁移任务：将 `new HTTPException(status, options)` 迁移为单参数对象工厂 `createHTTPException({ status, ...options })`（需跨多行合并位置参数并按类型注解保留 `import type { HTTPException }` 或清理无用值导入，随后跑 `pnpm exec tsc --noEmit` + 全套相关 Vitest + 残留清零检查）：
@@ -178,7 +192,40 @@ flowchart TD
 
 > M1 与 M2 均实现 **`tsc=true`、`vitest=true`、`residual=0`、`testsUntouched=true`、`postResolvedTools=0`、`redundantChecks=0`**；M4 紧接二次 `edit` 前主 Agent 补了 1 次 `read` 核对同文件原有未提交代码，随后 `edit` 与校验一次通过无版本冲突。
 
-### 4.3 已经证伪的负收益实验（接手人请勿重复踩坑！）
+### 4.3 `offload_live_server_verify` 实测汇总（`v0.5.0` 同环境 `run-live-server-ab.mjs` 代理抓包实测：`bare` vs `offload`）
+
+| 任务 | 场景说明 | Bare 裸跑（耗时 / 步数 / 主污染 / 费用） | Offload 卸载（耗时 / 步数 / 主污染 / 费用） | 相对 Bare |
+| :--- | :--- | :--- | :--- | :--- |
+| **S1** | 3 文件无单测 Node.js REST 服务（4 运行时 Bug × 6 探针） | 83.3s / 18步 (23工具) / 10.8KB / ¥0.03463 | **33.1s** (子LLM 4.0s) / **2步** (1工具) / **3.0KB** / **¥0.01926** | **快 60.3% (2.52×)，省钱 44.4%，主污染 -72.2%，0 进程泄漏** |
+| **S2** | 启动即崩 (`ReferenceError`) + 多接口 Header/JSON 错误（3 探针） | 49.7s / 9步 (11工具) / 5.7KB / ¥0.01488 | **40.8s** (子LLM 5.5s) / **2步** (1工具) / **2.4KB** / ¥0.01775* | **快 17.9%，主污染 -57.9%，输出 -38.7%，100% Prefix KV Cache 命中** |
+
+> \* 注：S2 `offload` 首轮系统提示词遭遇冷缓存（`cache=0, in=8813`，而 `bare` 复用了前序热缓存 `cache=5376`）；子 Agent 侧 `cache=8704` 100% 命中父前缀，若按同等热缓存折算 S2 `offload` 仅约 `¥0.0099`（省钱 ~33%）。
+
+2026-11-29 本地验收覆盖了完整 HTTP 响应超时、smoke 失败日志进入修复步骤、重启后复跑同一命令、已通过的命令发生回归时回滚、挂起命令的子进程端口释放，以及固定端口被占用时返回未解决。在独立临时项目中通过 `pnpm exec playwright test tests/page.spec.mjs` 驱动 Edge 完成页面点击和结果断言。该轮实际为 1/1 通过、子模型调用 0 次，服务端口已通过重新绑定复验。
+
+### 4.4 `offload_repro_and_fix` 搜索竞态实测
+
+Docker 启动后，`wb-proxy` 恢复服务。裸跑执行一轮，两个卸载组各执行两轮并交换顺序。各组从同一个有缺陷的 JavaScript 模块开始，指定执行路线。修前复现旧结果覆盖，修后统一在 5 个独立 Node 进程复核。所有运行通过，样例工作区只保留实现文件。
+
+| 轮次 | 路线 | 耗时 | 主会话步数 | 输出 token（含思考） | 费用（折算） |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| 1 | 裸跑 | 61.3s | 8 | 5,034 | ¥0.02468 |
+| 1 | 主 Agent 写复现后调用 `fix_loop` | 40.4s | 7 | 2,756 | ¥0.02440 |
+| 1 | `offload_repro_and_fix` | 43.4s | 3 | 1,890 | ¥0.02080 |
+| 2 | 主 Agent 写复现后调用 `fix_loop` | 37.8s | 7 | 2,930 | ¥0.01770 |
+| 2 | `offload_repro_and_fix` | 52.2s | 4 | 2,633 | ¥0.02507 |
+
+相对 `fix_loop` 对照，新工具两轮都减少了主会话步数与输出 token。第二轮 `fix_loop` 对照的首个主请求命中 8,448 个缓存 token，新工具的首个主请求两轮均为冷缓存。费用受缓存差异影响。首轮裸跑的补丁将加载器调用推迟到微任务，统一复核脚本等待加载器发起后再执行原断言。
+
+复核数据与可重放脚本位于 `C:/Users/pc/.gemini/antigravity/brain/76e39fd7-dd73-46de-bc48-c758333fb85c/scratch/dsh-cli/dsh-repro-live-ab-q15btigu.0ev`。
+
+前两轮回执之后各有一次源码读取和一次工作区清理检查。回执和 DSH 收尾提示现已注明复现用例通过 IPC 传递，生成的工作区复现文件为 0。单轮真机复测 `r3` 在调用工具前读了一次源码，收到回执后直接结束。独立复核 5/5 通过，耗时 29.4 秒，网关记录未缓存输入 11,328、缓存输入 29,056、输出 2,290 token（含思考 1,287），折算 ¥0.02107。
+
+#### 偶发测试命令验收
+
+在临时项目中实跑 Playwright 和 Edge，第二次命令执行捕获断言失败，同种子重放时原用例通过。工具随后在原有 `tests/labels.spec.mjs` 追加一条用例，修前连续两次确认该用例的断言失败，修后两次完整套件均通过，原捕获命令也通过。浏览器和测试命令使用真实执行，模型使用固定验收响应。本地还核验了种子重放、只执行到空套件时的报告、回归用例追加，以及未获得通过证据时恢复测试和实现文件。
+
+### 4.5 已经证伪的负收益实验（接手人请勿重复踩坑！）
 
 | 已证伪假设 | 实测结果 | 根因结论 |
 | :--- | :--- | :--- |
@@ -206,17 +253,20 @@ flowchart TD
 ## 6. 常用命令与下一步建议
 
 ### 本地开发与验收命令（在 `f:\plug` 执行）
+
+本仓库在 `.dsh-offload.json` 定义了 `check` 预设。通过 `offload_fix_loop` 传 `{"preset":"check","mode":"verify"}` 可以运行类型检查、测试和构建。需要失败后继续修复时传 `mode:"repair"`。
+
 ```powershell
 # 安装依赖
 pnpm install
 
-# 一键全量校验（类型检查 + 35 个单测 + 构建 lib/）
+# 类型检查、测试和构建
 pnpm run typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }; if ($LASTEXITCODE -eq 0) { pnpm run build }
 ```
 
 ### 下一步候选方向（均符合“强串行外部反馈循环 / 脏活麻烦活”胜负铁律）
 > 经验铁律：**凡主 Agent 能 1 步并行 `grep`/`read` 搞定的纯读任务一律不做；只做“必须多轮串行执行外部工具 + 噪音大 + 需事务清理/回滚”的重活，且先建真机 A/B，打不赢就砍。**
 
-1. **`offload_live_server_verify`（优先级最高，与现有双工具零重叠）**：本地服务空闲端口拉起 → 等 ready → 跑真实 HTTP/CLI 探针矩阵 → 抓服务端报错堆栈原生 `edit` 修复并重启复测 → `finally` 100% 杀干净进程树不留僵尸端口。
-2. **`offload_repro_and_fix`（补齐 `fix_loop` “尚无失败单测”前段空白）**：无现成红灯或偶发 Flaky 竞态 Bug → 在隔离快照内构造最小复现脚本 / 循环 N 次压测抓出红灯 → 转入 `fix_loop` 修复 → 连跑 N 次稳定全绿 → 自动擦净全部临时脚本与日志探针。
+1. **`offload_live_server_verify`** 在托管的本地服务上运行 HTTP 探针和项目检查命令。修复后重启复测，最终核实托管进程退出及端口释放。
+2. **`offload_repro_and_fix`** 支持结构化 JavaScript 用例和已有项目测试命令。命令模式先限次捕获，再固定条件重放。需要补回归时追加到已有测试文件，并实测新增用例在修前失败、修后通过。第 4.4 节记录了搜索竞态的真实对照。
 3. **`offload_refactor_migrate`（v0.4.0）** 支持跨文件语义/API 契约迁移、图内自愈和失败回滚。`RESOLVED` 需要迁移覆盖完整、验证命令全部通过，并在提供 `pattern` 时确认范围内零残留。

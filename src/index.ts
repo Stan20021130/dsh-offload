@@ -19,7 +19,9 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { ConfigSchema, resolveOffloadConfig, type OffloadPluginConfig } from './config.js'
 import { RecentFailedCheckCache, registerFailingCheckRouter } from './dsh/failure-router.js'
 import { createOffloadFixLoopTool } from './tools/offload-fix-loop.js'
+import { createOffloadLiveServerVerifyTool } from './tools/offload-live-server-verify.js'
 import { createOffloadRefactorMigrateTool } from './tools/offload-refactor-migrate.js'
+import { createOffloadReproAndFixTool } from './tools/offload-repro-and-fix.js'
 
 export {
   ConfigSchema,
@@ -29,6 +31,7 @@ export {
 } from './config.js'
 export type {
   OffloadFixLoopConfig,
+  OffloadLiveServerConfig,
   OffloadLlmConfig,
   OffloadMigrateConfig,
   OffloadPluginConfig,
@@ -39,7 +42,9 @@ export { observeFilesInSession } from './dsh/fs-observe.js'
 export { captureParentPrefix, type DshParentPrefix } from './dsh/parent-context.js'
 export * from './engine/index.js'
 export * from './graphs/fix-loop/index.js'
+export * from './graphs/live-server/index.js'
 export * from './graphs/migrate/index.js'
+export * from './graphs/repro/index.js'
 export { cleanBuildLog } from './graphs/triage/cleaner.js'
 export { parseAndClusterErrors } from './graphs/triage/parsers.js'
 export {
@@ -73,6 +78,8 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
     const failedCheckCache = new RecentFailedCheckCache()
     ctx.tools.register(createOffloadFixLoopTool(ctx, config, failedCheckCache))
     ctx.tools.register(createOffloadRefactorMigrateTool(ctx, config))
+    ctx.tools.register(createOffloadLiveServerVerifyTool(ctx, config))
+    ctx.tools.register(createOffloadReproAndFixTool(ctx, config))
     registerFailingCheckRouter(ctx, failedCheckCache)
 
     // Register static boot-time tool guidance sections (same official pattern as dsh-tool-fs / dsh-tool-jobs).
@@ -89,6 +96,13 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
     }).get('systemPrompt')
 
     if (systemPrompt && typeof systemPrompt.section === 'function') {
+      ctx.effect(() => systemPrompt.section!({
+        name: 'tool:offload_repro_and_fix',
+        order: 2380,
+        interpolate: false,
+        text: ({ scope }) => ctx.tools.get('offload_repro_and_fix', scope as never) === undefined ? ''
+          : 'When asked to repair an intermittent project test, use offload_repro_and_fix with reproCommand. For a local JavaScript functional defect, supply entryFile. Give the expected behavior and suspected implementation files. For an intermittent test, pass the existing testFile and a regressionCommand that reports individual test results when a new regression may be needed. Use offload_fix_loop for ordinary consistently failing checks.',
+      }))
       ctx.effect(() =>
         systemPrompt.section!({
           name: 'tool:offload_fix_loop',
@@ -97,7 +111,7 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
           text: ({ scope }) =>
             ctx.tools.get('offload_fix_loop', scope as never) === undefined
               ? ''
-              : 'Delegate failing build, typecheck, lint, or test commands to offload_fix_loop. Include the exact verification scope the user needs. When its RESOLVED or ALREADY PASSING receipt covers that scope, finish directly using the reported file-by-file fixes and snapshot diff. For follow-up work, use synchronized files directly and address only missing evidence or outstanding checks.',
+              : 'Use offload_fix_loop for project verification or repair. Supply a named preset from .dsh-offload.json in the project directory or the exact commands. Use mode verify when the request is to check and report. Use mode repair when the task authorizes fixes. Finish directly from a receipt that covers the requested scope.',
         }),
       )
       ctx.effect(() =>
@@ -109,6 +123,17 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
             ctx.tools.get('offload_refactor_migrate', scope as never) === undefined
               ? ''
               : 'Use offload_refactor_migrate IMMEDIATELY on Turn 1 — do NOT pre-grep or pre-read all target files into the main session first — when applying a consistent semantic refactor, API/helper migration, or contract update across 3+ files and verifying with build/typecheck/test commands. It discovers all matching files deterministically (0-Token via pattern/symbols + scopeHints + optional excludeFiles) and reads them inside the sub-graph. Read at most 1 reference/helper file first ONLY if the new API signature is not already specified. Skip it for 1-2 file edits (use edit directly) or when a failing check already lists all errors (use offload_fix_loop directly). Combine multiple vitest test paths into ONE command inside `commands`. When its RESOLVED receipt covers the requested verification scope, answer directly from the reported migrated files, residual match count, and snapshot diff without re-reading or re-running checks.',
+        }),
+      )
+      ctx.effect(() =>
+        systemPrompt.section!({
+          name: 'tool:offload_live_server_verify',
+          order: 2370,
+          interpolate: false,
+          text: ({ scope }) =>
+            ctx.tools.get('offload_live_server_verify', scope as never) === undefined
+              ? ''
+              : 'Use offload_live_server_verify when the request needs a local HTTP server for endpoint checks, smoke tests, or Playwright. Pass HTTP probes and/or the project’s existing test commands. Commands should use the injected BASE_URL for the managed server. Set maxIterations to 0 for verification only. When the receipt covers the requested checks, report its results, cleanup evidence, and any fixes directly.',
         }),
       )
     }

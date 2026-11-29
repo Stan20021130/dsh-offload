@@ -1,5 +1,6 @@
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
-import { extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { extname, isAbsolute, join, resolve } from 'node:path'
+import { isPhysicalPath, pathKey, relativeFile } from '../scoped-files.js'
 import { isTestFilePath } from '../fix-loop/localize.js'
 import type { MigrateBatch, MigrateFileSlice, MigrateInput } from './types.js'
 
@@ -29,14 +30,6 @@ interface SourceFile {
   readonly rel: string
   readonly abs: string
   readonly explicit: boolean
-}
-
-function pathKey(path: string): string {
-  return process.platform === 'win32' ? path.toLowerCase() : path
-}
-
-function relativeFile(cwd: string, path: string): string {
-  return relative(cwd, path).replace(/\\/g, '/')
 }
 
 function resolveInsideWorkspace(filePath: string, cwd: string): string | undefined {
@@ -116,25 +109,6 @@ function buildVerbatimWindows(lines: readonly string[], matchedLines: readonly n
   return {
     content: parts.join('\n\n'),
     includesMatches: matchedLines.every((line) => shown.some((window) => line >= window.start && line <= window.end)),
-  }
-}
-
-async function isPhysicalPath(cwd: string, physicalCwd: string, file: string): Promise<boolean> {
-  return relative(resolve(physicalCwd, relative(cwd, file)), await realpath(file)) === ''
-}
-
-/** Resolve a selected file to the same path for writes, snapshots and observation. */
-export async function createMigrationFileResolver(cwd: string, files: readonly string[]) {
-  const physicalCwd = await realpath(cwd)
-  const allowed = new Map(files.map((file) => [pathKey(file), resolve(cwd, file)]))
-  return async (file: string) => {
-    const allowedPath = allowed.get(pathKey(relativeFile(cwd, file)))
-    if (!allowedPath) return undefined
-    try {
-      return await isPhysicalPath(cwd, physicalCwd, allowedPath) ? allowedPath : undefined
-    } catch {
-      return undefined
-    }
   }
 }
 

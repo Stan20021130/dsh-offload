@@ -1,6 +1,8 @@
 export type ToolchainKind =
   | 'typescript'
   | 'vitest-jest'
+  | 'playwright'
+  | 'node-test'
   | 'eslint'
   | 'pytest'
   | 'go'

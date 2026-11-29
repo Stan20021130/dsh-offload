@@ -26,6 +26,24 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     await rm(workDir, { recursive: true, force: true })
   })
 
+  it('runs fresh checks in verify mode even when an earlier failure is cached', async () => {
+    const command = 'node green.mjs'
+    await writeFile(join(workDir, 'green.mjs'), 'console.log("Tests  1 passed (1)")\n')
+    const initialCachedChecks = new Map<string, CheckCommandResult>([[command, {
+      command, passed: false, exitCode: 1, timedOut: false, signalName: null, durationMs: 0,
+      failureScore: 1, summaryLines: [], rawOutput: 'Earlier failure',
+    }]])
+
+    const run = await runFixLoop({
+      input: { cwd: workDir, commands: [command], mode: 'verify', initialCachedChecks },
+      config: resolveOffloadConfig(),
+    })
+    expect(run.state.allPassed).toBe(true)
+    expect(run.state.llmCalls).toBe(0)
+    expect(run.state.checkResults[0]).toMatchObject({ exitCode: 0, summaryLines: ['Tests  1 passed (1)'] })
+    expect(run.trace.find((node) => node.node === 'run_initial_checks')?.meta?.['reusedCachedFailures']).toBe(0)
+  })
+
   it('keeps complete diff hunks and shows the original end of file', async () => {
     const file = 'src/long.ts'
     const resolvedPath = join(workDir, file)
@@ -273,7 +291,7 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     expect(await readFile(join(workDir, file), 'utf8')).toBe(original)
   })
 
-  it('reuses fresh initialCachedChecks to skip redundant initial check execution while still running live verification after edits', async () => {
+  it.each([1, 2])('reuses a failed observation once and live-verifies all %s configured command(s) after editing', async (occurrences) => {
     await writeFile(join(workDir, 'src/utils/v.mjs'), 'export const ok = false\n')
     await writeFile(
       join(workDir, 'count-runs.mjs'),
@@ -306,7 +324,7 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     const run = await runFixLoop({
       input: {
         cwd: workDir,
-        commands: ['node count-runs.mjs'],
+        commands: Array<string>(occurrences).fill('node count-runs.mjs'),
         initialCachedChecks: cached,
       },
       config: resolveOffloadConfig(),
@@ -323,9 +341,9 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     })
 
     expect(run.state.allPassed).toBe(true)
-    // Script ran ONLY ONCE (post-patch live verification), NOT twice (initial cached check was reused)!
+    expect(run.state.stats?.reusedCachedFailures).toBe(1)
     const runLog = (await readFile(join(workDir, 'runs.log'), 'utf8')).trim().split('\n')
-    expect(runLog).toHaveLength(1)
+    expect(runLog).toHaveLength(2 * occurrences - 1)
   })
 
   it('anchors large (>450 line) impl files by failing-test symbols and promotes barrel re-export targets to Tier 1', async () => {

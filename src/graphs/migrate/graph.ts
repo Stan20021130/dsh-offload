@@ -6,7 +6,8 @@ import { buildUnifiedDiffsForFiles, runChecksSequentially, verificationImproved 
 import { localizeFailures } from '../fix-loop/localize.js'
 import { applyProposedEdits, generateFixPatch, restoreSnapshots } from '../fix-loop/patch.js'
 import type { AppliedFileRecord, FixLoopAttempt, FixLoopState, LlmPatchProposal } from '../fix-loop/types.js'
-import { countMigrationResiduals, createMigrationFileResolver, discoverAndBatchMigrationTargets } from './discover.js'
+import { createScopedFileResolver } from '../scoped-files.js'
+import { countMigrationResiduals, discoverAndBatchMigrationTargets } from './discover.js'
 import { formatMigrateReport, migrationResolved } from './formatter.js'
 import { generateMigrationBatchPatch } from './prompts.js'
 import type { MigrateBatchAttempt, MigrateState } from './types.js'
@@ -128,7 +129,7 @@ export function createMigrateGraph(deps: MigrateGraphDeps): CompiledGraph<Migrat
         return { ...next, subagentUsage, batchAttempts: [...state.batchAttempts, attempt] }
       }
 
-      const resolveAllowedFile = await createMigrationFileResolver(state.input.cwd, batch.files.map((file) => file.file))
+      const resolveAllowedFile = await createScopedFileResolver(state.input.cwd, batch.files.map((file) => file.file))
       const applied = await applyProposedEdits({
         cwd: state.input.cwd,
         edits: proposal.edits,
@@ -175,7 +176,7 @@ export function createMigrateGraph(deps: MigrateGraphDeps): CompiledGraph<Migrat
         expandFiles: state.expandFiles,
         signal: ctx.signal,
       })
-      const resolveAllowedFile = await createMigrationFileResolver(state.input.cwd, state.scopeFiles)
+      const resolveAllowedFile = await createScopedFileResolver(state.input.cwd, state.scopeFiles)
       const implFiles = []
       for (const file of localized.implFiles) {
         if (await resolveAllowedFile(file.resolvedPath)) implFiles.push(file)

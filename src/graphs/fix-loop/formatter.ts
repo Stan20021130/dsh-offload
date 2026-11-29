@@ -1,13 +1,13 @@
 import type { CheckCommandResult, FixLoopState, FixLoopStats } from './types.js'
 
 function appendCheck(lines: string[], command: string, result?: CheckCommandResult): void {
-  if (!result) {
+  if (!result || result.pending) {
     lines.push(`- PENDING \`${command}\``)
     return
   }
   const status = result.passed ? 'PASS' : result.timedOut ? 'TIMEOUT' : 'FAIL'
   const exit = result.exitCode ?? result.signalName ?? 'unavailable'
-  lines.push(`- ${status} \`${command}\` (exit=${exit}, ${(result.durationMs / 1000).toFixed(1)}s)`)
+  lines.push(`- ${status} \`${command}\` (${result.observation ?? `exit=${exit}`}, ${(result.durationMs / 1000).toFixed(1)}s)`)
   for (const summary of result.summaryLines) lines.push(`    ${summary}`)
 }
 
@@ -21,30 +21,38 @@ function appendCheck(lines: string[], command: string, result?: CheckCommandResu
  */
 export function formatFixLoopReport(
   state: Readonly<FixLoopState>,
-  options: { readonly showStats: boolean },
+  options: { readonly showStats: boolean; readonly title?: string },
 ): { readonly report: string; readonly stats: FixLoopStats } {
+  const title = options.title ?? 'Offload Fix Loop'
   const durationMs = Math.round(performance.now() - state.startedAtMs)
   const modified = [...state.modifiedFilesMap.values()]
   const observedSet = new Set(state.observedFiles)
   const totalChecks = state.input.commands.length
+  const reusedCachedFailures = state.reusedCachedFailures ?? 0
   const focusedChecks = state.focusedCheckResults ?? []
   const passedChecks = focusedChecks.length ? 0 : state.checkResults.filter((r) => r.passed).length
 
   const lines: string[] = []
 
-  if (state.allPassed && state.iteration === 0) {
-    lines.push(`[Offload Fix Loop] ALREADY PASSING — All verification checks passed (${passedChecks}/${totalChecks} checks, 0 edits needed)`)
+  if (state.input.mode === 'verify') {
+    const status = state.allPassed ? 'VERIFIED' : state.stopReason ? 'VERIFICATION INCOMPLETE' : 'VERIFICATION FAILED'
+    lines.push(`[${title}] ${status} — ${passedChecks}/${totalChecks} checks passed (${(durationMs / 1000).toFixed(1)}s)`)
+  } else if (state.allPassed && state.iteration === 0) {
+    lines.push(`[${title}] ALREADY PASSING — All verification checks passed (${passedChecks}/${totalChecks} checks, 0 edits needed)`)
   } else if (state.allPassed) {
     lines.push(
-      `[Offload Fix Loop] RESOLVED — All verification checks passed (${passedChecks}/${totalChecks} checks, ${state.iteration} iteration${state.iteration === 1 ? '' : 's'}, ${(durationMs / 1000).toFixed(1)}s)`,
+      `[${title}] RESOLVED — All verification checks passed (${passedChecks}/${totalChecks} checks, ${state.iteration} iteration${state.iteration === 1 ? '' : 's'}, ${(durationMs / 1000).toFixed(1)}s)`,
     )
   } else {
     const status = focusedChecks.length
       ? `${focusedChecks.length} focused checks passed. Full verification pending.`
       : `${passedChecks}/${totalChecks} requested checks passed after ${state.iteration} iteration(s).`
-    lines.push(`[Offload Fix Loop] PARTIAL / UNRESOLVED — ${status}`)
-    if (state.stopReason === 'budget') lines.push('Stopped at the work deadline to finish the handoff.')
-    if (state.stopReason === 'incomplete-verification') lines.push('Stopped after verification was interrupted.')
+    lines.push(`[${title}] PARTIAL / UNRESOLVED — ${status}`)
+  }
+  if (!state.allPassed && state.stopReason === 'budget') lines.push('Stopped at the work deadline to finish the handoff.')
+  if (!state.allPassed && state.stopReason === 'incomplete-verification') lines.push('Stopped after verification was interrupted.')
+  if (reusedCachedFailures > 0) {
+    lines.push(`Initial diagnosis reused ${reusedCachedFailures} failed shell check result(s).`)
   }
 
   lines.push('')
@@ -127,7 +135,7 @@ export function formatFixLoopReport(
       : ''
     lines.push('')
     lines.push(
-      `Offload Fix Loop Stats: resolved=${state.allPassed} | iterations=${state.iteration} | llmCalls=${state.llmCalls} | filesModified=${modified.length} | failures ${state.initialFailureScore}->${state.currentFailureScore} | ${durationMs}ms${tokenPart}`,
+      `${title} Stats: resolved=${state.allPassed} | iterations=${state.iteration} | llmCalls=${state.llmCalls} | filesModified=${modified.length} | failures ${state.initialFailureScore}->${state.currentFailureScore} | ${durationMs}ms${tokenPart}`,
     )
   }
 
@@ -136,6 +144,7 @@ export function formatFixLoopReport(
     resolved: state.allPassed,
     iterations: state.iteration,
     llmCalls: state.llmCalls,
+    reusedCachedFailures,
     modifiedFiles: modified.length,
     initialFailureScore: state.initialFailureScore,
     finalFailureScore: state.currentFailureScore,

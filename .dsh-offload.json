@@ -1,0 +1,5 @@
+{
+  "presets": {
+    "check": ["pnpm run typecheck", "pnpm test", "pnpm run build"]
+  }
+}

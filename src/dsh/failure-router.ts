@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm/message'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -6,6 +7,8 @@ import { countFailuresInOutput, extractVerificationReceiptLines } from '../graph
 import type { CheckCommandResult } from '../graphs/fix-loop/types.js'
 import { cleanBuildLog } from '../graphs/triage/cleaner.js'
 import { parseAndClusterErrors } from '../graphs/triage/parsers.js'
+import { loadCheckPreset } from '../tools/check-presets.js'
+import { resolveOffloadToolCwd } from '../tools/context.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -18,13 +21,16 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 const SHELL_TOOL_NAMES = new Set(['pwsh', 'bash', 'sh', 'shell', 'exec', 'terminal', 'run_command'])
-const MUTATING_TOOL_NAMES = new Set(['edit', 'write', 'offload_fix_loop', 'offload_refactor_migrate', 'patch', 'apply_patch'])
+const OFFLOAD_TOOL_NAMES = new Set(['offload_fix_loop', 'offload_refactor_migrate', 'offload_live_server_verify', 'offload_repro_and_fix'])
+const MUTATING_TOOL_NAMES = new Set(['edit', 'write', 'patch', 'apply_patch', ...OFFLOAD_TOOL_NAMES])
 const FRESH_CHECK_TTL_MS = 60_000
 
 const VERIFICATION_CMD_RE =
   /\b(?:vitest|jest|mocha|ava|tap|pytest|unittest|tsc|typecheck|eslint|oxlint|biome|flake8|mypy|ruff|pyright|pylint)\b|\b(?:cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|mvn\s+(?:test|compile|verify|package)|(?:gradle|\.?\/?gradlew)\s+(?:test|check|build)|(?:pnpm|npm|yarn|bun)\s+(?:run\s+|exec\s+)?(?:test|build|typecheck|check|lint|tsc|vitest|jest|eslint))\b/i
 
 const EXIT_NONZERO_RE = /\[exit code:\s*([1-9]\d*)\]/i
+const OUTPUT_TRUNCATED_RE = /^\[(?:output truncated|truncated)\b/im
+const INTERRUPTED_RE = /^\[(?:timed out\b|stopped:|killed by signal:|sandbox:)/im
 const FAILURE_MARKER_RE =
   /(?:⎯+\s*Failed Tests\s+\d+|Test Files\s+\d+\s+failed\b|Test Suites:\s*\d+\s+failed\b|Tests:\s*\d+\s+failed\b|error TS\d{4}:|error\[E\d{4}\]:|^=+\s*FAILURES\s*=+|^FAILED\s+\S+\.py\b|^FAILED\s+\((?:failures|errors)=\d+|^---\s+FAIL:\s+\S+|\[ERROR\]\s+COMPILATION ERROR|\bBUILD FAILED\b)/m
 
@@ -46,8 +52,12 @@ export function extractCleanVerificationCommand(rawCommand: string): string | un
   return withoutPipe
 }
 
-function normalizeCmdKey(cmd: string): string {
-  return cmd.trim().replace(/\s+/g, ' ')
+function commandKey(cwd: string, command: string): string {
+  return JSON.stringify([cwd, command.trim()])
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
 function extractTextFromBlocks(blocks: readonly ContentBlock[]): string {
@@ -74,16 +84,14 @@ interface CachedFailedCheckEntry {
 }
 
 /**
- * Per-session short-TTL store of freshly observed failing verification checks.
- * Lets `offload_fix_loop` skip redundantly re-running the exact command that JUST failed
- * seconds earlier in `pwsh`/`bash` (saving 5-10s), while automatically invalidating on any
- * file modification (`edit` / `write` / `offload_fix_loop`). Post-patch verification always runs live.
+ * Short-lived shell failures keyed by session, working directory and exact command.
+ * Only the initial repair diagnosis consumes this evidence.
  */
 export class RecentFailedCheckCache {
   private readonly bySession = new Map<string, Map<string, CachedFailedCheckEntry>>()
 
-  recordFailure(sessionKey: string, cleanCmd: string, rawOutput: string, exitCode: number | null): void {
-    // Only cache when structured errors were genuinely captured (guards against over-truncated pipes)
+  recordFailure(sessionKey: string, cwd: string, command: string, rawOutput: string, exitCode: number): void {
+    // Only preserve failures with diagnostic evidence the repair graph can use.
     const cleaned = cleanBuildLog(rawOutput).cleaned
     const parsed = parseAndClusterErrors(cleaned, 30)
     if (parsed.parsedErrorCount === 0 && !FAILURE_MARKER_RE.test(cleaned)) {
@@ -94,9 +102,10 @@ export class RecentFailedCheckCache {
     const entry: CachedFailedCheckEntry = {
       capturedAt: Date.now(),
       result: {
-        command: cleanCmd,
+        command,
         passed: false,
-        exitCode: exitCode ?? 1,
+        exitCode,
+        observation: `exit=${exitCode} in earlier shell run`,
         timedOut: false,
         signalName: null,
         durationMs: 0,
@@ -111,18 +120,25 @@ export class RecentFailedCheckCache {
       sessMap = new Map()
       this.bySession.set(sessionKey, sessMap)
     }
-    sessMap.set(normalizeCmdKey(cleanCmd), entry)
+    sessMap.set(commandKey(cwd, command), entry)
   }
 
-  getFreshMap(sessionKey: string, commands: readonly string[]): ReadonlyMap<string, CheckCommandResult> {
+  forgetFailure(sessionKey: string, cwd: string, command: string): void {
+    this.bySession.get(sessionKey)?.delete(commandKey(cwd, command))
+  }
+
+  getFreshMap(sessionKey: string, cwd: string, commands: readonly string[]): ReadonlyMap<string, CheckCommandResult> {
     const sessMap = this.bySession.get(sessionKey)
     if (!sessMap || sessMap.size === 0) return new Map()
     const now = Date.now()
     const matched = new Map<string, CheckCommandResult>()
     for (const cmd of commands) {
-      const hit = sessMap.get(normalizeCmdKey(cmd))
+      const key = commandKey(cwd, cmd)
+      const hit = sessMap.get(key)
       if (hit && now - hit.capturedAt <= FRESH_CHECK_TTL_MS) {
         matched.set(cmd, { ...hit.result, command: cmd })
+      } else if (hit) {
+        sessMap.delete(key)
       }
     }
     return matched
@@ -142,7 +158,7 @@ export class RecentFailedCheckCache {
  *   main agent delegates directly to `offload_fix_loop`.
  */
 export function registerFailingCheckRouter(ctx: Context, cache?: RecentFailedCheckCache): void {
-  const lastHintBySession = new Map<string, { cmd: string; at: number }>()
+  const lastHintBySession = new Map<string, { key: string; at: number }>()
   const recentReadsBySession = new Map<string, Map<string, number>>()
 
   const recordRead = (sessionKey: string, filePath: string): void => {
@@ -193,19 +209,22 @@ export function registerFailingCheckRouter(ctx: Context, cache?: RecentFailedChe
     // Any file-mutating tool immediately invalidates cached check failures for this session
     if (MUTATING_TOOL_NAMES.has(exec.name)) {
       cache?.invalidate(sessionKey)
-      if ((exec.name === 'offload_fix_loop' || exec.name === 'offload_refactor_migrate') && decision.kind === 'accept' && !result.isError) {
+      if (OFFLOAD_TOOL_NAMES.has(exec.name) && decision.kind === 'accept' && !result.isError) {
         const value = decision.value ?? result.value
         if (value && typeof value === 'object' && !Array.isArray(value) && value['resolved'] === true) {
+          const text = exec.name === 'offload_live_server_verify'
+            ? 'The offload receipt is final verification for its listed HTTP probes and project checks, with managed shutdown and port release confirmed. When it covers the user’s request, give the final answer from those results and any snapshot diff.'
+            : exec.name === 'offload_repro_and_fix'
+              ? 'When the reproduction and project checks in the receipt cover the user’s request, finish from the failing assertion, passing replays, and snapshot diff.'
+                + (record(exec.arguments)?.reproCommand ? '' : ' The case ran over IPC and generated zero reproduction files in the workspace.')
+              : 'The offload receipt is final verification for its listed commands. When they cover the user’s request, give the final answer from the reported fixes, test counts, and snapshot diff. Run a check only for a scope still required by the request.'
           const notice = createUserMessage({
             source: {
               kind: 'dsh-offload-router',
               form: 'notice',
               summary: 'Offload verification completed',
             },
-            content: [{
-              type: 'text',
-              text: 'The offload receipt is final verification for its listed commands. When they cover the user’s request, give the final answer from the reported fixes, test counts, and snapshot diff. Run a check only for a scope still required by the request.',
-            }],
+            content: [{ type: 'text', text }],
           })
           return {
             ...decision,
@@ -221,42 +240,65 @@ export function registerFailingCheckRouter(ctx: Context, cache?: RecentFailedChe
     if (!ctx.tools.get('offload_fix_loop', exec.agent)) return decision
 
     const rawCmd = extractShellCommand(exec.arguments)
-    if (!rawCmd) return decision
-    const cleanCmd = extractCleanVerificationCommand(rawCmd)
+    const cleanCmd = rawCmd && extractCleanVerificationCommand(rawCmd)
+    // Sliced or compound calls can change the workspace or report a different exit status.
+    const plain = cleanCmd && rawCmd?.trim() === cleanCmd && !/[\r\n;|&<>]/.test(cleanCmd)
+    if (!plain) cache?.invalidate(sessionKey)
     if (!cleanCmd) return decision
 
+    const value = record(decision.value ?? result.value)
+    const args = record(exec.arguments)
+    const workdir = [value?.cwd, args?.workdir, args?.cwd].find((path): path is string => typeof path === 'string' && path.length > 0)
+    const sessionCwd = resolve(resolveOffloadToolCwd(ctx, exec))
+    const cwd = resolve(sessionCwd, workdir ?? '.')
+    if (plain) cache?.forgetFailure(sessionKey, cwd, cleanCmd)
     const text = extractTextFromBlocks(result.content)
-    const exitMatch = EXIT_NONZERO_RE.exec(text)
-    const hasNonZeroExit = exitMatch !== null
-    const hasFailureMarker = FAILURE_MARKER_RE.test(text)
-    if (!result.isError && !hasNonZeroExit && !hasFailureMarker) {
+    const sandbox = record(value?.sandbox)
+    if (result.isError || exec.signal.aborted || value?.kind === 'background' || value?.kind === 'promoted'
+      || value?.timedOut === true || value?.aborted === true || value?.stopped !== undefined || typeof value?.signal === 'string'
+      || sandbox?.denied || sandbox?.runnerFailed || INTERRUPTED_RE.test(text)) {
       return decision
     }
 
-const SLICING_PIPE_RE = /\|\s*(?:Select-Object|Select-String|head|tail|grep|rg)\b/i
+    const exitMatch = EXIT_NONZERO_RE.exec(text)
+    const exitCode = typeof value?.exitCode === 'number' ? value.exitCode : exitMatch?.[1] ? Number(exitMatch[1]) : undefined
+    const failedExit = exitCode !== undefined && Number.isInteger(exitCode) && exitCode !== 0
+    if (!failedExit && !FAILURE_MARKER_RE.test(text)) return decision
 
-    // Only cache when the shell command was NOT output-sliced (e.g. `| Select-Object -Last 120` can hide earlier failing suites!)
-    if (!SLICING_PIPE_RE.test(rawCmd)) {
-      cache?.recordFailure(sessionKey, cleanCmd, text, exitMatch?.[1] ? Number(exitMatch[1]) : 1)
+    const truncated = record(value?.stdout)?.truncated || record(value?.stderr)?.truncated || OUTPUT_TRUNCATED_RE.test(text)
+    if (plain && failedExit && !truncated) {
+      cache?.recordFailure(sessionKey, cwd, cleanCmd, text, exitCode)
     }
 
     const now = Date.now()
+    const key = commandKey(cwd, cleanCmd)
     const prev = lastHintBySession.get(sessionKey)
-    if (prev && prev.cmd === cleanCmd && now - prev.at < 20_000) {
+    if (prev && prev.key === key && now - prev.at < 20_000) {
       return decision
     }
-    lastHintBySession.set(sessionKey, { cmd: cleanCmd, at: now })
+    lastHintBySession.set(sessionKey, { key, at: now })
 
     const failureCount = countFailuresInOutput(text, false)
     // Skip offloading when there is only 1 failure and the main agent JUST read that exact file (1-step direct edit is faster!)
     if (failureCount <= 1 && wasSingleFileRecentlyRead(sessionKey, text)) {
       return decision
     }
+    const preset = plain ? await loadCheckPreset(cwd, 'check', exec.signal).catch(() => undefined) : undefined
+    if (exec.signal.aborted) return decision
+    const matchesPreset = preset?.includes(cleanCmd) === true
+    const repairArgs = {
+      ...(matchesPreset ? { preset: 'check' } : { commands: [cleanCmd] }),
+      mode: 'repair',
+      ...(cwd === sessionCwd ? {} : { cwd }),
+      goal: 'Diagnose and fix the requested implementation failures without modifying test files',
+    }
     const noticeText = [
       `[dsh-offload] Failing verification check detected (\`${cleanCmd}\`, ~${failureCount} failure${failureCount === 1 ? '' : 's'}).`,
-      `Do NOT manually read or edit implementation files to chase these failures — delegate this fix loop immediately by calling \`offload_fix_loop\`:`,
-      `\`{"commands": [${JSON.stringify(cleanCmd)}], "goal": "Diagnose and fix all root-cause implementation failures without modifying test files"}\``,
-      `(Include any other required verification commands such as typecheck/build in \`commands\`.)`,
+      'For verification-only requests, report this failure and use verify mode for any remaining checks.',
+      matchesPreset
+        ? 'When the task authorizes repair and requests the project check suite, call `offload_fix_loop` with the matching preset. Use explicit commands for a narrower scope.'
+        : 'When the task authorizes repairs, delegate with `offload_fix_loop`. Include other required verification commands in `commands`.',
+      `\`${JSON.stringify(repairArgs)}\``,
       'When the receipt covers the required checks, finish directly from the per-file fixes and snapshot diff in the report.',
     ].join('\n')
 

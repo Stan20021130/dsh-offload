@@ -1,35 +1,13 @@
-import { isAbsolute, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-working-directory'
-import { DEFAULT_OFFLOAD_MODEL, type ResolvedOffloadConfig } from '../config.js'
+import type { ResolvedOffloadConfig } from '../config.js'
 import type { RecentFailedCheckCache } from '../dsh/failure-router.js'
 import { observeFilesInSession } from '../dsh/fs-observe.js'
-import { captureParentPrefix } from '../dsh/parent-context.js'
 import { runFixLoop } from '../graphs/fix-loop/index.js'
-import { resolveOffloadLlmClient } from '../llm/client.js'
-
-/** Resolve the provider's Flash model ID (preferring exact parent Flash model for 100% Prefix KV Cache hit). */
-async function resolveProviderFlashModel(
-  llm: LlmRuntime | undefined,
-  provider: string | undefined,
-  parentModel: string | undefined,
-): Promise<string> {
-  if (parentModel && /flash/i.test(parentModel)) return parentModel
-  if (llm && provider && typeof llm.listModels === 'function') {
-    try {
-      const models = await llm.listModels(provider)
-      const exact = models.find((m) => m.id === DEFAULT_OFFLOAD_MODEL)
-      if (exact) return exact.id
-      const flash = models.find((m) => /flash/i.test(m.id))
-      if (flash) return flash.id
-    } catch {
-      // Fall back to default model id
-    }
-  }
-  return DEFAULT_OFFLOAD_MODEL
-}
+import type { OffloadLlmClient } from '../llm/client.js'
+import { loadCheckPreset } from './check-presets.js'
+import { resolveOffloadToolContext, resolveOffloadToolCwd } from './context.js'
 
 /**
  * Primary DSH tool offloading the entire diagnose -> localize -> patch -> re-verify
@@ -43,16 +21,23 @@ export function createOffloadFixLoopTool(
   return defineTool({
     name: 'offload_fix_loop',
     description:
-      'Delegate failing build, typecheck, lint, or test commands to a sequential repair and verification loop with rollback. '
-      + 'The report starts with the exact verification scope and exit codes, followed by file-by-file fixes, observation status, and the snapshot diff. '
+      'Run project checks or repair failures in a sequential loop with rollback. '
+      + 'Choose explicit commands or a project preset. Use verify mode for requests to run checks and report results. '
       + 'Finish directly from a passing receipt that covers the requested scope.',
     parameters: {
       commands: {
         type: 'array',
-        required: true,
         items: { type: 'string' },
-        description:
-          'Verification commands to run sequentially until all pass (e.g. ["pnpm exec tsc --noEmit", "pnpm exec vitest run src/utils/cookie.test.ts"]).',
+        description: 'Exact verification commands to run in order. Supply commands or preset.',
+      },
+      preset: {
+        type: 'string',
+        description: 'Name of a check preset in .dsh-offload.json at the project root, such as "check".',
+      },
+      mode: {
+        type: 'string',
+        enum: ['verify', 'repair'] as const,
+        description: '"verify" runs checks and reports results. "repair" also repairs failures. Presets default to verify and explicit commands default to repair.',
       },
       goal: {
         type: 'string',
@@ -69,7 +54,7 @@ export function createOffloadFixLoopTool(
       },
       maxIterations: {
         type: 'integer',
-        description: 'Maximum diagnose-patch-verify iterations (default: 5, max: 8).',
+        description: 'Maximum iterations in repair mode (default: 5, max: 8).',
       },
       cwd: {
         type: 'string',
@@ -85,6 +70,7 @@ export function createOffloadFixLoopTool(
           resolved: { type: 'boolean', required: true },
           iterations: { type: 'integer', required: true },
           llmCalls: { type: 'integer', required: true },
+          reusedCachedFailures: { type: 'integer', required: true },
           modifiedFiles: {
             type: 'array',
             required: true,
@@ -100,50 +86,39 @@ export function createOffloadFixLoopTool(
     timeoutMs: config.fixLoop.timeoutMs,
     async execute(args, exec) {
       const startedAtMs = performance.now()
-      const commands = (args.commands ?? []).map((c) => c.trim()).filter((c) => c.length > 0)
+      const preset = args.preset?.trim()
+      if ((args.preset === undefined) === (args.commands === undefined)) {
+        throw new ToolArgsError(['Supply exactly one of `commands` or `preset`.'])
+      }
+      if (preset === '') throw new ToolArgsError(['`preset` must be a non-empty name.'])
+
+      const effectiveCwd = resolve(resolveOffloadToolCwd(ctx, exec, args.cwd))
+      const mode = args.mode ?? (preset === undefined ? 'repair' : 'verify')
+      const commands = preset === undefined
+        ? (args.commands ?? []).map((command) => command.trim()).filter(Boolean)
+        : await loadCheckPreset(effectiveCwd, preset, exec.signal)
       if (commands.length === 0) {
         throw new ToolArgsError(['`commands` must include at least one non-empty verification command'])
       }
 
-      const sessionCwd = exec.agent ? ctx.get('workingDirectory')?.get(exec.agent.session) : undefined
-      const effectiveCwd = args.cwd
-        ? (isAbsolute(args.cwd) || !sessionCwd ? args.cwd : resolve(sessionCwd, args.cwd))
-        : (sessionCwd ?? process.cwd())
-
-      const dshLlm = ctx.get('llm')
-      const parentPrefix = config.fixLoop.inheritParentContext ? captureParentPrefix(exec) : undefined
-      const routedHeader = exec.agent?.session.requestHeader()?.config
-      const effectiveProvider = config.llm.provider ?? parentPrefix?.provider ?? routedHeader?.provider ?? exec.agent?.options.provider
-      const effectiveFlashModel = await resolveProviderFlashModel(
-        dshLlm,
-        effectiveProvider,
-        parentPrefix?.parentModel ?? routedHeader?.model,
-      )
-
-      const llmClient = resolveOffloadLlmClient(config.llm, {
-        llm: dshLlm,
-        route: {
-          provider: effectiveProvider,
-          model: effectiveFlashModel,
-          sessionId: exec.agent?.session.id,
-          purpose: 'offload-fix-loop',
-          ...(parentPrefix ? { parentPrefix } : {}),
-        },
-      })
-
-      if (!llmClient) {
-        throw new Error(
-          'offload_fix_loop requires an LLM route (DSH `ctx.llm` provider or `llm.endpoint.baseUrl` in plugin config).',
-        )
+      let repairClient: Promise<OffloadLlmClient> | undefined
+      const getRepairClient = () => {
+        repairClient ??= resolveOffloadToolContext(
+          ctx, config, exec, effectiveCwd, 'offload-fix-loop', config.fixLoop.inheritParentContext,
+        ).then((context) => context.llmClient)
+        return repairClient
       }
 
       const sessionKey = exec.agent?.session?.id ?? '__default__'
-      const initialCachedChecks = failedCheckCache?.getFreshMap(sessionKey, commands)
+      const initialCachedChecks = mode === 'repair'
+        ? failedCheckCache?.getFreshMap(sessionKey, effectiveCwd, commands)
+        : undefined
 
       const run = await runFixLoop({
         input: {
           cwd: effectiveCwd,
           commands,
+          mode,
           ...(args.goal ? { goal: args.goal } : {}),
           ...(args.targetFiles && args.targetFiles.length > 0 ? { targetFiles: args.targetFiles } : {}),
           allowEditTests: args.allowEditTests ?? false,
@@ -152,7 +127,7 @@ export function createOffloadFixLoopTool(
           ...(initialCachedChecks && initialCachedChecks.size > 0 ? { initialCachedChecks } : {}),
         },
         config,
-        llmClient,
+        llmClient: mode === 'repair' ? getRepairClient : undefined,
         signal: exec.signal,
         startedAtMs,
       })
@@ -163,6 +138,7 @@ export function createOffloadFixLoopTool(
         resolved: run.state.allPassed,
         iterations: stats?.iterations ?? run.state.iteration,
         llmCalls: stats?.llmCalls ?? run.state.llmCalls,
+        reusedCachedFailures: stats?.reusedCachedFailures ?? 0,
         modifiedFiles: [...run.state.modifiedFilesMap.values()].map((m) => m.file),
         initialFailureScore: stats?.initialFailureScore ?? run.state.initialFailureScore,
         finalFailureScore: stats?.finalFailureScore ?? run.state.currentFailureScore,
