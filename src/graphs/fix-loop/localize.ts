@@ -1,11 +1,15 @@
-import { readFile, stat } from 'node:fs/promises'
+import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isPhysicalPath, pathKey } from '../scoped-files.js'
 import { cleanBuildLog } from '../triage/cleaner.js'
 import { parseAndClusterErrors } from '../triage/parsers.js'
+import { createProjectModuleResolver, nearestWorkspaceFile, withinWorkspace } from '../typescript-project.js'
 import type { CheckCommandResult, FailingAssertionItem, FocusedModuleTask, LocalizedSourceFile } from './types.js'
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs|e2e|fixtures?|mocks?)\/|[._-](?:test|spec)\.[^/]+$/i
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec|specs|e2e|fixtures?|mocks?)\/|[._-](?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|(?:Tests?|IT)\.java$/i
 const SKIP_PATH_RE = /(?:^|\/)(?:node_modules|\.git|\.venv|venv|dist|build|target|\.pnpm)\//i
+const C_FAMILY_RE = /\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+)$/i
 
 const MAX_FULL_IMPL_LINES = 450
 const MAX_FULL_IMPL_CHARS = 18_000
@@ -28,9 +32,50 @@ function resolveInsideCwd(file: string, cwd: string): string | undefined {
   if (!file || file.startsWith('node:') || file.startsWith('<')) return undefined
   const candidate = isAbsolute(file) ? resolve(file) : resolve(cwd, file)
   const rel = normSlash(relative(cwd, candidate))
-  if (rel.startsWith('..') || isAbsolute(rel)) return undefined
+  if (!withinWorkspace(cwd, candidate)) return undefined
   if (SKIP_PATH_RE.test(rel)) return undefined
   return candidate
+}
+
+function commandDirectory(cwd: string, command: string): string {
+  const option = /(?:^|\s)(?:-C|--dir|--prefix)\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/.exec(command)
+  return option ? resolve(cwd, option[1] ?? option[2] ?? option[3]!) : cwd
+}
+
+function diagnosticPaths(cwd: string, workspaceFile: (file: string) => Promise<boolean>, signal?: AbortSignal) {
+  let files: string[] | undefined
+  return async (rawPath: string, command: string): Promise<string | undefined> => {
+    let path = rawPath
+    try { if (path.startsWith('file:')) path = fileURLToPath(path) } catch { return undefined }
+    const direct = resolveInsideCwd(path, cwd)
+    const subdir = !isAbsolute(path) ? resolveInsideCwd(resolve(commandDirectory(cwd, command), path), cwd) : undefined
+    for (const candidate of new Set([subdir, direct])) {
+      if (candidate && await workspaceFile(candidate)) return candidate
+    }
+    if (!direct || isAbsolute(path) || signal?.aborted) return undefined
+    if (!files) {
+      files = []
+      const dirs = [cwd]
+      while (dirs.length && !signal?.aborted) {
+        const dir = dirs.pop()!
+        const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+        for (const entry of entries) {
+          const full = join(dir, entry.name)
+          if (entry.name.startsWith('.') || !resolveInsideCwd(full, cwd) || SKIP_PATH_RE.test(`${normSlash(relative(cwd, full))}/`)) continue
+          if (entry.isDirectory()) dirs.push(full)
+          else if (entry.isFile()) files.push(full)
+        }
+      }
+    }
+    const suffix = '/' + pathKey(normSlash(path))
+    const matches: string[] = []
+    for (const file of files) {
+      if (!pathKey(normSlash(file)).endsWith(suffix)) continue
+      matches.push(file)
+      if (matches.length > 1) return undefined
+    }
+    return matches[0]
+  }
 }
 
 async function isRegularFile(p: string): Promise<boolean> {
@@ -45,10 +90,14 @@ async function resolveRelativeModulePath(fromAbsFile: string, specifier: string,
   // Support Python workspace-root imports encoded with `@pyroot:` prefix
   if (specifier.startsWith('@pyroot:')) {
     const modPath = specifier.slice('@pyroot:'.length)
-    const pyBase = resolve(cwd, modPath)
-    for (const cand of [`${pyBase}.py`, join(pyBase, '__init__.py')]) {
+    const project = nearestWorkspaceFile(cwd, fromAbsFile, 'pyproject.toml')
+    const root = project ? dirname(project) : cwd
+    for (const base of [root, join(root, 'src'), cwd]) {
+      const pyBase = resolve(base, modPath)
+      for (const cand of [`${pyBase}.py`, join(pyBase, '__init__.py')]) {
       const safe = resolveInsideCwd(cand, cwd)
       if (safe && (await isRegularFile(safe))) return safe
+      }
     }
     return undefined
   }
@@ -79,10 +128,37 @@ async function resolveRelativeModulePath(fromAbsFile: string, specifier: string,
   return undefined
 }
 
-/** Extract static relative imports (including `.` / `..`, and Python workspace-root imports) from JS/TS/Python files. */
-function extractRelativeImportSpecifiers(sourceText: string, filePath: string): string[] {
+/** Extract import paths that can be resolved against the workspace. */
+function extractImportSpecifiers(sourceText: string, filePath: string): string[] {
   const specs = new Set<string>()
   const ext = extname(filePath).toLowerCase()
+
+  if (C_FAMILY_RE.test(ext)) {
+    for (const match of sourceText.matchAll(/^\s*#\s*include\s+(?:"([^"\r\n]+)"|<([^>\r\n]+)>)/gm)) {
+      if (match[1] || (match[2] && C_FAMILY_RE.test(match[2]))) specs.add(`./${match[1] ?? match[2]}`)
+    }
+    return [...specs]
+  }
+  if (ext === '.java') {
+    for (const match of sourceText.matchAll(/^\s*import\s+(?:(static)\s+)?([\w.$]+(?:\.\*)?);/gm)) {
+      const type = match[1] ? match[2]!.replace(/\.[^.]+$/, '') : match[2]!
+      if (!type.endsWith('.*')) specs.add(type.replace(/\./g, '/') + '.java')
+    }
+    return [...specs]
+  }
+  if (ext === '.rs') {
+    for (const match of sourceText.matchAll(/\bmod\s+(\w+)\s*;/g)) specs.add(`./${match[1]}`)
+    for (const match of sourceText.matchAll(/\buse\s+(\w+)::((?:\w+::)*)/g)) {
+      specs.add(`${match[1]}/${match[2]!.slice(0, -2).replaceAll('::', '/')}`)
+    }
+    return [...specs]
+  }
+  if (ext === '.go') {
+    for (const match of sourceText.matchAll(/^\s*import\s+(?:\(([^)]*)\)|([^\r\n]+))/gm)) {
+      for (const path of (match[1] ?? match[2]!).matchAll(/"([^"\r\n]+)"/g)) specs.add(path[1]!)
+    }
+    return [...specs]
+  }
 
   if (ext === '.py') {
     for (const m of sourceText.matchAll(/^\s*from\s+(\.+[\w.]*)\s+import\b/gm)) {
@@ -101,10 +177,10 @@ function extractRelativeImportSpecifiers(sourceText: string, filePath: string): 
     return [...specs]
   }
 
-  for (const m of sourceText.matchAll(/(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"](\.\.?(?:\/[^'"]*)?)['"]/g)) {
+  for (const m of sourceText.matchAll(/(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"\r\n]+)['"]/g)) {
     if (m[1]) specs.add(m[1])
   }
-  for (const m of sourceText.matchAll(/require\(\s*['"](\.\.?(?:\/[^'"]*)?)['"]\s*\)/g)) {
+  for (const m of sourceText.matchAll(/(?:require|import)\(\s*['"]([^'"\r\n]+)['"]\s*\)/g)) {
     if (m[1]) specs.add(m[1])
   }
   return [...specs]
@@ -113,6 +189,8 @@ function extractRelativeImportSpecifiers(sourceText: string, filePath: string): 
 /** Guess sibling implementation file for a test file (e.g. `src/utils/cookie.test.ts` -> `src/utils/cookie.ts`). */
 async function findSiblingImplFile(testAbsPath: string, cwd: string): Promise<string | undefined> {
   const withoutTest = testAbsPath.replace(/[._-](?:test|spec)(\.[^\\/]+)$/i, '$1')
+    .replace(/([\\/])test_([^\\/]+\.py)$/i, '$1$2')
+    .replace(/([\\/])src([\\/])test([\\/])java([\\/].+?)(?:Tests?|IT)\.java$/, '$1src$2main$3java$4.java')
   if (withoutTest !== testAbsPath) {
     const safe = resolveInsideCwd(withoutTest, cwd)
     if (safe && (await isRegularFile(safe))) return safe
@@ -297,14 +375,45 @@ export interface LocalizationResult {
 }
 
 /**
- * Derive a single-test-file fast verification command from the suite's test command
- * (supports `vitest`, `jest`, and `pytest`, preserving runner prefix & config flags).
+ * Derive a narrower check for a supported runner, preserving its scope and known options.
  * Returns `undefined` when no per-file test runner command can be safely derived.
  */
-export function synthesizeFastTestCommand(commands: readonly string[], testFile: string): string | undefined {
+export function synthesizeFastTestCommand(commands: readonly string[], testFile: string, cwd?: string): string | undefined {
   for (const cmd of commands) {
     if (!cmd || /[;&|]/.test(cmd)) continue
-    const tokens = cmd.trim().split(/\s+/).filter(Boolean)
+    const tokens: string[] = cmd.trim().match(/(?:"[^"]*"|'[^']*'|[^\s'"])+/g) ?? []
+    // Copy only common, well-understood flags. Otherwise use the original check suite.
+    const file = normSlash(testFile)
+    const base = cwd && commandDirectory(cwd, cmd)
+    const scopedFile = normSlash(base ? relative(base, resolve(cwd!, file)) : file)
+    if (!/^[\w@./ -]+$/.test(scopedFile) || scopedFile.startsWith('../') || isAbsolute(scopedFile)) continue
+    const quote = (value: string) => value.includes(' ') ? JSON.stringify(value) : value
+    const go = /^(go(?:\s+-C\s+(?:"[^"]+"|'[^']+'|[\w./-]+))?)\s+test((?:\s+(?:-(?:race|v|short|cover)|-(?:count|timeout|tags|shuffle)=[\w.,+-]+))*)(?:\s+([./\w-]+))?$/.exec(cmd.trim())
+    if (go && /_test\.go$/.test(file)) {
+      if (!base && go[1] !== 'go') continue
+      const pkg = normSlash(dirname(scopedFile))
+      const originalScope = (go[3] ?? '.').replace(/^\.\//, '').replace(/\/$/, '')
+      if (originalScope === '...' || originalScope === pkg || (originalScope.endsWith('/...')
+        && (pkg === originalScope.slice(0, -4) || pkg.startsWith(originalScope.slice(0, -3))))) {
+        return `${go[1]} test${go[2]} ${pkg === '.' || !pkg ? '.' : quote(`./${pkg}`)}`
+      }
+    }
+    const rust = /(?:^|\/)tests\/([\w-]+)\.rs$/.exec(file)
+    if (rust && /^cargo\s+test(?:\s+--(?:workspace|all-features|no-default-features|locked|offline|release))*$/.test(cmd.trim())) {
+      const flags = tokens.slice(2).filter((flag) => flag !== '--workspace')
+      const manifest = cwd && nearestWorkspaceFile(cwd, resolve(cwd, file), 'Cargo.toml')
+      if (tokens.includes('--workspace') && !manifest) continue
+      const path = manifest ? normSlash(relative(cwd!, manifest)) : undefined
+      if (path && !/^[\w@./ -]+$/.test(path)) continue
+      return ['cargo test', ...flags, ...(path ? ['--manifest-path', quote(path)] : []), '--test', rust[1]].join(' ')
+    }
+    const java = /(?:^|\/)src\/test\/java\/(.+)\.java$/.exec(file)
+    if (java && /^[\w/]+$/.test(java[1]!) && /^(?:\.\.?[/\\])?mvn(?:w(?:\.cmd)?)?(?:\s+-(?:q|B|o))*\s+test$/.test(cmd.trim())) {
+      const pom = cwd && nearestWorkspaceFile(cwd, resolve(cwd, file), 'pom.xml')
+      const path = pom ? normSlash(relative(cwd!, pom)) : undefined
+      if (path && !/^[\w@./ -]+$/.test(path)) continue
+      return [...tokens, ...(path ? ['-f', quote(path)] : []), `-Dtest=${java[1]!.replaceAll('/', '.')}`].join(' ')
+    }
     let runner: string | undefined
     const runnerIdx = tokens.findIndex((t) => {
       const base = t.replace(/^.*[\\/]/, '').replace(/\.(?:mjs|cjs|js|cmd|exe)$/i, '').toLowerCase()
@@ -336,7 +445,7 @@ export function synthesizeFastTestCommand(commands: readonly string[], testFile:
       }
     }
 
-    return [...head, ...keptFlags, testFile].join(' ')
+    return [...head, ...keptFlags, quote(scopedFile)].join(' ')
   }
   return undefined
 }
@@ -353,10 +462,69 @@ export async function localizeFailures(options: {
   readonly checkResults: readonly CheckCommandResult[]
   readonly targetFiles?: readonly string[]
   readonly expandFiles?: readonly string[]
+  readonly allowEditTests?: boolean
+  readonly focusedCommands?: Readonly<Record<string, string>>
   readonly resolveAllowedFile?: (path: string) => Promise<string | undefined>
   readonly signal?: AbortSignal
 }): Promise<LocalizationResult> {
   const { cwd, checkResults, targetFiles, signal } = options
+  const resolveProject = createProjectModuleResolver(cwd)
+  const physicalCwd = await realpath(cwd)
+  const workspaceFile = async (file: string) => await isPhysicalPath(cwd, physicalCwd, file).catch(() => false) && await isRegularFile(file)
+  const resolveDiagnostic = diagnosticPaths(cwd, workspaceFile, signal)
+  const goModules = new Map<string, string | undefined>()
+  const rustPackages = new Map<string, string | undefined>()
+  const goSources = async (directory: string) => {
+    if (!resolveInsideCwd(directory, cwd) || !await isPhysicalPath(cwd, physicalCwd, directory).catch(() => false)) return []
+    const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
+    return entries.filter((entry) => entry.isFile() && entry.name.endsWith('.go') && !entry.name.endsWith('_test.go'))
+      .sort((a, b) => a.name.localeCompare(b.name)).map((entry) => join(directory, entry.name))
+  }
+  const resolveImports = async (from: string, specifier: string): Promise<readonly string[]> => {
+    const ext = extname(from).toLowerCase()
+    if (ext === '.go') {
+      const manifest = nearestWorkspaceFile(cwd, from, 'go.mod')
+      if (!manifest || !await workspaceFile(manifest)) return []
+      if (!goModules.has(manifest)) {
+        const source = await readFile(manifest, { encoding: 'utf8', signal }).catch(() => '')
+        goModules.set(manifest, /^module\s+([\w./-]+)/m.exec(source)?.[1])
+      }
+      const name = goModules.get(manifest)
+      return name && (specifier === name || specifier.startsWith(`${name}/`))
+        ? goSources(resolve(dirname(manifest), specifier.slice(name.length).replace(/^\//, ''))) : []
+    }
+    let found = resolveProject(specifier, from) ?? await resolveRelativeModulePath(from, specifier, cwd)
+    if (ext === '.java') {
+      const project = /^(.*)(?:^|\/)src\/(?:main|test)\/java\//i.exec(normSlash(relative(cwd, from)))
+      const source = `src/main/java/${specifier}`
+      const local = resolve(cwd, project?.[1] ?? '', source)
+      found = await workspaceFile(local) ? local : await resolveDiagnostic(source, '')
+    } else if (ext === '.rs') {
+      const manifest = nearestWorkspaceFile(cwd, from, 'Cargo.toml')
+      let base = dirname(from)
+      let modulePath = specifier
+      if (!specifier.startsWith('./')) {
+        if (!manifest || !await workspaceFile(manifest)) return []
+        const [crate, ...segments] = specifier.split('/')
+        if (!rustPackages.has(manifest)) {
+          const source = await readFile(manifest, { encoding: 'utf8', signal }).catch(() => '')
+          const pkg = source.split(/^\[/m).find((part) => part.startsWith('package]'))
+          rustPackages.set(manifest, /^name\s*=\s*["']([\w-]+)/m.exec(pkg ?? '')?.[1]?.replaceAll('-', '_'))
+        }
+        if (crate !== 'crate' && crate !== rustPackages.get(manifest)) return []
+        const sourceRoot = join(dirname(manifest), 'src')
+        base = crate === 'crate' && !withinWorkspace(sourceRoot, from) ? dirname(from) : sourceRoot
+        modulePath = segments.join('/')
+      }
+      const candidates = modulePath ? [`${resolve(base, modulePath)}.rs`, resolve(base, modulePath, 'mod.rs')] : [join(base, 'lib.rs')]
+      for (const path of candidates) {
+        if (resolveInsideCwd(path, cwd) && await workspaceFile(path)) { found = path; break }
+      }
+    } else if (C_FAMILY_RE.test(ext)) {
+      found ??= await resolveDiagnostic(specifier, '')
+    }
+    return found && await workspaceFile(found) ? [found] : []
+  }
   const expanded = new Set((options.expandFiles ?? []).map((file) => resolveInsideCwd(file, cwd)))
   const failingChecks = checkResults.filter((r) => !r.passed && !r.pending)
 
@@ -372,14 +540,15 @@ export async function localizeFailures(options: {
     if (parsed.clusters.length > 0) {
       for (const c of parsed.clusters) {
         const primaryLoc = c.locations[0]
-        const fileKey = primaryLoc?.file ? normSlash(primaryLoc.file) : '__unknown__'
+        const primary = primaryLoc?.file ? await resolveDiagnostic(primaryLoc.file, check.command) : undefined
+        const fileKey = primary ? normSlash(relative(cwd, primary)) : primaryLoc?.file ? normSlash(primaryLoc.file) : '__unknown__'
         const countForFile = perFileAssertionCount.get(fileKey) ?? 0
         // Cap at 5 distinct clusters per file so one noisy file doesn't crowd out other failing modules
         if (countForFile >= 5) continue
         perFileAssertionCount.set(fileKey, countForFile + 1)
 
         allAssertions.push({
-          ...(primaryLoc?.file ? { file: normSlash(primaryLoc.file) } : {}),
+          ...(primaryLoc?.file ? { file: fileKey } : {}),
           ...(primaryLoc?.line !== undefined ? { line: primaryLoc.line } : {}),
           toolchain: c.toolchain,
           category: c.category,
@@ -390,7 +559,7 @@ export async function localizeFailures(options: {
         })
 
         for (const loc of c.locations) {
-          const abs = resolveInsideCwd(loc.file, cwd)
+          const abs = await resolveDiagnostic(loc.file, check.command)
           if (!abs) continue
           const arr = fileErrorLines.get(abs) ?? []
           if (loc.line !== undefined) arr.push(loc.line)
@@ -425,7 +594,7 @@ export async function localizeFailures(options: {
     lines: readonly number[] = [],
     sourceTestAbs?: string,
   ): void => {
-    if (isTestFilePath(relative(cwd, absPath))) return
+    if (!options.allowEditTests && isTestFilePath(relative(cwd, absPath))) return
     const existing = implCandidates.get(absPath)
     if (existing) {
       if (tier < existing.tier) {
@@ -445,7 +614,7 @@ export async function localizeFailures(options: {
   // Explicit targetFiles passed by caller are always Tier 1
   for (const tf of targetFiles ?? []) {
     const abs = resolveInsideCwd(tf, cwd)
-    if (abs && (await isRegularFile(abs))) {
+    if (abs && await workspaceFile(abs)) {
       addImpl(abs, 1, 200, 'caller target file')
     }
   }
@@ -465,6 +634,7 @@ export async function localizeFailures(options: {
     const rel = normSlash(relative(cwd, absPath))
     if (isTestFilePath(rel)) {
       testFileLines.set(absPath, lines)
+      if (options.allowEditTests) addImpl(absPath, 1, 210, 'editable failing test', lines, absPath)
     } else if (primaryErrorFiles.has(absPath)) {
       addImpl(absPath, 1, 220, 'direct compiler/runtime error location', lines)
     } else {
@@ -511,24 +681,28 @@ export async function localizeFailures(options: {
 
     // 3a. Sibling implementation file (highest confidence Tier 1: `foo.test.ts` -> `foo.ts`)
     const sibling = await findSiblingImplFile(testAbs, cwd)
-    if (sibling) {
+    if (sibling && await workspaceFile(sibling)) {
       addImpl(sibling, 1, 200, `sibling implementation of failing test ${rel}`, [], testAbs)
       tier1ImplPaths.push(sibling)
     }
 
+    if (testAbs.endsWith('_test.go')) {
+      for (const path of await goSources(dirname(testAbs))) {
+        addImpl(path, 2, 130, `Go package source for ${rel}`, [], testAbs)
+      }
+    }
+
     // 3b. Direct relative imports in failing test file
-    const specs = extractRelativeImportSpecifiers(text, testAbs)
+    const specs = extractImportSpecifiers(text, testAbs)
     let promotedSameDir = Boolean(sibling)
-    for (const spec of specs) {
-      const resolved = await resolveRelativeModulePath(testAbs, spec, cwd)
-      if (!resolved) continue
+    for (const spec of specs) for (const resolved of await resolveImports(testAbs, spec)) {
       const impRel = normSlash(relative(cwd, resolved))
       if (isTestFilePath(impRel)) continue
       const isSameDir = dirname(resolved) === dirname(testAbs)
-      const isGenericFramework = /(?:^|\/)(?:hono|context|types|index)\.[cm]?[jt]s$/i.test(impRel) && !isSameDir
+      const isGenericFramework = /(?:^|\/)(?:hono|context|types)\.[cm]?[jt]s$/i.test(impRel) && !isSameDir
 
       // If a failing test has no sibling impl file, promote its first same-dir impl import to Tier 1
-      if (!promotedSameDir && isSameDir) {
+      if (!promotedSameDir && (isSameDir || (!spec.startsWith('.') && !isGenericFramework))) {
         addImpl(resolved, 1, 170, `primary implementation imported by ${rel}`, [], testAbs)
         tier1ImplPaths.push(resolved)
         promotedSameDir = true
@@ -553,11 +727,9 @@ export async function localizeFailures(options: {
     const implRel = normSlash(relative(cwd, implAbs))
     const thinBarrel = isThinBarrelFile(text)
     const barrelMeta = implCandidates.get(implAbs)
-    const specs = extractRelativeImportSpecifiers(text, implAbs)
+    const specs = extractImportSpecifiers(text, implAbs)
     let promotedBarrelTarget = false
-    for (const spec of specs) {
-      const resolved = await resolveRelativeModulePath(implAbs, spec, cwd)
-      if (!resolved) continue
+    for (const spec of specs) for (const resolved of await resolveImports(implAbs, spec)) {
       const targetRel = normSlash(relative(cwd, resolved))
       if (isTestFilePath(targetRel)) continue
       if (/(?:^|\/)(?:hono|context|types)\.[cm]?[jt]s$/i.test(targetRel) && !thinBarrel) continue
@@ -646,7 +818,7 @@ export async function localizeFailures(options: {
       const loaded: LocalizedSourceFile = {
         file: rel,
         resolvedPath: absPath,
-        isTestFile: false,
+        isTestFile: isTestFilePath(rel),
         totalLines: lines.length,
         isComplete,
         content,
@@ -682,13 +854,16 @@ export async function localizeFailures(options: {
   // AND fast single-file test commands can be safely synthesized.
   // For >=4 modules, bounded mini-batches (MAX_IMPL_FILES=4) avoid the 6-10 serial RTT latency floor.
   const focusedModules: FocusedModuleTask[] = []
-  if (testContextFiles.length >= 2 && testContextFiles.length <= 3) {
+  const explicitCommands = new Map(Object.entries(options.focusedCommands ?? {})
+    .map(([file, command]) => [pathKey(normSlash(file)), command.trim()]))
+  if ((testContextFiles.length >= 2 && testContextFiles.length <= 3) || options.focusedCommands) {
     const failingCommands = failingChecks.map((c) => c.command)
     const sortedTests = [...testContextFiles].sort((a, b) => a.file.localeCompare(b.file))
 
     for (const tf of sortedTests) {
       if (signal?.aborted) break
-      const fastCheckCommand = synthesizeFastTestCommand(failingCommands, tf.file)
+      const fastCheckCommand = explicitCommands.get(pathKey(tf.file))
+        || (testContextFiles.length >= 2 && testContextFiles.length <= 3 ? synthesizeFastTestCommand(failingCommands, tf.file, cwd) : undefined)
       if (!fastCheckCommand) continue
 
       const modImpls: LocalizedSourceFile[] = []
@@ -753,6 +928,7 @@ export async function localizeFailures(options: {
     testContextFiles: testContextFiles.sort((a, b) =>
       Number(relatedTests.has(b.resolvedPath)) - Number(relatedTests.has(a.resolvedPath)),
     ),
-    focusedModules: focusedModules.length >= 2 && focusedModules.length <= 3 ? focusedModules : [],
+    focusedModules: (explicitCommands.size > 0 || (focusedModules.length >= 2 && focusedModules.length <= 3))
+      && new Set(focusedModules.map((module) => module.fastCheckCommand)).size === focusedModules.length ? focusedModules : [],
   }
 }

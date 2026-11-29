@@ -36,6 +36,9 @@ export function buildLiveServerPatchPrompt(state: Readonly<LiveServerState>): st
   parts.push(`Iteration: ${state.iteration} of ${state.maxIterations}`)
   parts.push(`Goal: ${state.input.goal}`)
   parts.push(`Start command: \`${state.input.startCommand}\``)
+  for (const service of state.input.services ?? []) {
+    parts.push(`Dependency ${service.name}: \`${service.startCommand}\` (${service.readiness ?? 'http'} readiness)`)
+  }
   parts.push(`Allow editing test files: ${state.input.allowEditTests === true ? 'YES' : 'NO (strictly forbidden)'}`)
 
   const cycle = state.lastCycle

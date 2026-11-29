@@ -106,6 +106,7 @@ function buildVerbatimWindow(lines: readonly string[], anchorLines: readonly num
 export async function localizeLiveServerFiles(options: {
   readonly cwd: string
   readonly startCommand: string
+  readonly setupCommands?: readonly string[]
   readonly commands?: readonly string[]
   readonly cycle: LiveCycleResult
   readonly targetFiles?: readonly string[]
@@ -113,7 +114,7 @@ export async function localizeLiveServerFiles(options: {
   readonly allowEditTests: boolean
   readonly signal?: AbortSignal
 }): Promise<readonly LocalizedSourceFile[]> {
-  const { cwd, startCommand, commands, cycle, targetFiles, expandFiles, allowEditTests, signal } = options
+  const { cwd, startCommand, setupCommands, commands, cycle, targetFiles, expandFiles, allowEditTests, signal } = options
   const scores = new Map<string, { score: number; lines: Set<number>; reasons: Set<string> }>()
   const checkFiles = new Set<string>()
   for (const command of commands ?? []) {
@@ -156,6 +157,13 @@ export async function localizeLiveServerFiles(options: {
     if (result.passed) continue
     for (const hit of extractCandidatesFromText(result.rawOutput.slice(-8_000))) {
       await bump(hit.file, 125, 'project check output', hit.line)
+    }
+  }
+  const failedSetup = new Set(cycle.setupResults?.filter((result) => !result.passed).map((result) => result.command))
+  for (const command of setupCommands ?? []) {
+    const instantiated = cycle.services?.some(({ port }) => failedSetup.has(command.replace(/\{\{\s*PORT\s*\}\}/g, String(port))))
+    for (const hit of extractCandidatesFromText(command)) {
+      await bump(hit.file, failedSetup.has(command) || instantiated ? 205 : 75, 'setup command', hit.line)
     }
   }
 

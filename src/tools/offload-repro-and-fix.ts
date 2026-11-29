@@ -10,9 +10,9 @@ import { resolveOffloadToolContext, resolveOffloadToolCwd } from './context.js'
 export function createOffloadReproAndFixTool(ctx: Context, config: ResolvedOffloadConfig) {
   return defineTool({
     name: 'offload_repro_and_fix',
-    description: 'Capture, replay, and repair an intermittently failing project test command, or reproduce a JavaScript functional defect from an entry module and expected behavior. Use the existing test when it can replay the failure. If it cannot, the tool can append and prove one deterministic case in an existing JavaScript or TypeScript test file.',
+    description: 'Capture, replay, and repair an intermittently failing project test command, or reproduce a JavaScript or TypeScript functional defect from a local entry module. Entry plans can exercise functions, constructors, factories, and object state. Reuse an existing case when it can replay the failure; otherwise append a deterministic case to an existing JavaScript or TypeScript test file.',
     parameters: {
-      entryFile: { type: 'string', description: 'Relative .js, .mjs or .cjs implementation module Node can import directly. Supply entryFile or reproCommand.' },
+      entryFile: { type: 'string', description: 'Local .js, .mjs, .cjs, .ts, .mts or .cts implementation module. TypeScript needs Node 22.15+ with synchronous hooks. Supply entryFile or reproCommand.' },
       reproCommand: { type: 'string', description: 'Existing test command for an intermittent assertion. Supports {{SEED}} and receives DSH_REPRO_SEED in its environment.' },
       captureRuns: { type: 'integer', description: 'Maximum capture attempts with consecutive seeds for reproCommand (1 to 20, default 10).' },
       seed: { type: 'integer', description: 'First non-negative seed for reproCommand (default 1). The captured failing seed is reused for confirmation and verification.' },

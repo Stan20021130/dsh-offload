@@ -4,7 +4,7 @@ import { stripVTControlCharacters } from 'node:util'
 import type { ResolvedOffloadConfig } from '../../config.js'
 import type { OffloadLlmClient } from '../../llm/client.js'
 import { buildUnifiedDiffsForFiles, formatFixLoopReport, isTestFilePath, localizeFailures, restoreSnapshots, runChecksSequentially } from '../fix-loop/index.js'
-import type { AppliedFileRecord, CheckCommandResult } from '../fix-loop/types.js'
+import type { AppliedFileRecord, CheckCommandResult, FileSnapshot } from '../fix-loop/types.js'
 import { createScopedFileResolver, relativeFile } from '../scoped-files.js'
 import { cleanBuildLog } from '../triage/cleaner.js'
 import { parseAndClusterErrors } from '../triage/parsers.js'
@@ -69,7 +69,7 @@ export async function runCommandRepro(options: {
   let subagentUsage = EMPTY_USAGE
   let reproduced = false
   const evidence: string[] = []
-  const originals = new Map<string, string>()
+  const originals = new Map<string, FileSnapshot>()
 
   function finish(report: string, modifiedFiles: readonly string[] = []): ReproResult {
     const resolved = modifiedFiles.length > 0

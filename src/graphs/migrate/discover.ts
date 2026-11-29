@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto'
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { extname, isAbsolute, join, resolve } from 'node:path'
-import { isPhysicalPath, pathKey, relativeFile } from '../scoped-files.js'
+import { createScopedFileResolver, isPhysicalPath, pathKey, relativeFile } from '../scoped-files.js'
 import { isTestFilePath } from '../fix-loop/localize.js'
 import type { MigrateBatch, MigrateFileSlice, MigrateInput } from './types.js'
+import { findSymbolReferences } from './references.js'
 
 const SKIP_DIRS = new Set([
   'node_modules', '.git', '.hg', '.svn', 'dist', 'build', 'lib', 'out', 'target',
@@ -15,15 +17,17 @@ const SOURCE_EXTENSIONS = new Set([
   '.rb', '.php', '.swift', '.vue', '.svelte',
 ])
 
-const MAX_SCAN_FILES = 2_500
 const MAX_FILE_BYTES = 350_000
 const MAX_FULL_FILE_LINES = 450
 const MAX_FULL_FILE_CHARS = 16_000
 const WINDOW_RADIUS = 22
-export const MAX_TARGET_FILES = 32
-
-type ScopeOptions = Pick<MigrateInput, 'cwd' | 'files' | 'symbols' | 'pattern' | 'scopeHints' | 'excludeFiles' | 'allowEditTests'> & {
+type ScopeOptions = Pick<MigrateInput, 'cwd' | 'files' | 'symbols' | 'pattern' | 'scopeHints' | 'excludeFiles' | 'allowEditTests' | 'reference'> & {
   readonly signal?: AbortSignal
+  readonly deadlineAtMs?: number
+}
+
+function workEnded(options: ScopeOptions): boolean {
+  return Boolean(options.signal?.aborted) || performance.now() >= (options.deadlineAtMs ?? Infinity)
 }
 
 interface SourceFile {
@@ -116,7 +120,7 @@ async function selectSources(options: ScopeOptions, scan: boolean): Promise<{
   readonly files: readonly SourceFile[]
   readonly issues: string[]
 }> {
-  const { cwd, allowEditTests, signal } = options
+  const { cwd, allowEditTests } = options
   const physicalCwd = await realpath(cwd)
   const excluded = (options.excludeFiles ?? []).flatMap((file) => {
     const path = resolveInsideWorkspace(file.trim(), cwd)
@@ -129,48 +133,39 @@ async function selectSources(options: ScopeOptions, scan: boolean): Promise<{
   const files = new Map<string, SourceFile>()
   const issues: string[] = []
   const roots: string[] = []
-  const add = (abs: string, explicit: boolean): boolean => {
+  const add = (abs: string, explicit: boolean): void => {
     const rel = relativeFile(cwd, abs)
     const key = pathKey(rel)
-    if (files.has(key) || isExcluded(rel) || (!allowEditTests && isTestFilePath(rel))) return true
-    if (files.size >= MAX_SCAN_FILES) return false
+    if (files.has(key) || isExcluded(rel) || (!allowEditTests && isTestFilePath(rel))) return
     files.set(key, { rel, abs, explicit })
-    return true
   }
 
-  const includePath = async (path: string, explicit: boolean): Promise<boolean> => {
+  const includePath = async (path: string, explicit: boolean): Promise<void> => {
     const abs = resolveInsideWorkspace(path, cwd)
-    if (abs !== undefined && isExcluded(relativeFile(cwd, abs))) return true
+    if (abs !== undefined && isExcluded(relativeFile(cwd, abs))) return
     try {
       if (abs === undefined || !await isPhysicalPath(cwd, physicalCwd, abs)) throw new Error('invalid path')
       const info = await stat(abs)
       if (info.isFile()) return add(abs, explicit)
       if (!explicit && info.isDirectory()) {
         roots.push(abs)
-        return true
+        return
       }
     } catch {
       // Keep the caller's boundary and record the unreadable path.
     }
     issues.push(`Invalid ${explicit ? 'target file' : 'scope hint'}: ${path}`)
-    return true
   }
 
   for (const path of options.files ?? []) {
-    if (signal?.aborted) break
-    if (!await includePath(path, true)) {
-      issues.push(`Scan limit of ${MAX_SCAN_FILES} files reached.`)
-      return { files: [...files.values()], issues }
-    }
+    if (workEnded(options)) break
+    await includePath(path, true)
   }
-  if (scan && !signal?.aborted) {
+  if (scan && !workEnded(options)) {
     if (options.scopeHints?.length) {
       for (const hint of options.scopeHints) {
-        if (signal?.aborted) break
-        if (!await includePath(hint, false)) {
-          issues.push(`Scan limit of ${MAX_SCAN_FILES} files reached.`)
-          return { files: [...files.values()], issues }
-        }
+        if (workEnded(options)) break
+        await includePath(hint, false)
       }
     } else {
       roots.push(resolve(cwd))
@@ -179,7 +174,7 @@ async function selectSources(options: ScopeOptions, scan: boolean): Promise<{
 
   const visited = new Set<string>()
   for (let i = 0; i < roots.length; i += 1) {
-    if (signal?.aborted) break
+    if (workEnded(options)) break
     const dir = roots[i]!
     const key = pathKey(dir)
     if (visited.has(key) || isExcluded(relativeFile(cwd, dir))) continue
@@ -188,20 +183,20 @@ async function selectSources(options: ScopeOptions, scan: boolean): Promise<{
       const entries = await readdir(dir, { withFileTypes: true })
       entries.sort((a, b) => a.name.localeCompare(b.name))
       for (const entry of entries) {
+        if (workEnded(options)) break
         if (entry.name.startsWith('.')) continue
         const full = join(dir, entry.name)
         if (entry.isDirectory() && !SKIP_DIRS.has(pathKey(entry.name))) {
           roots.push(full)
-        } else if (entry.isFile() && SOURCE_EXTENSIONS.has(extname(entry.name).toLowerCase()) && !add(full, false)) {
-          issues.push(`Scan limit of ${MAX_SCAN_FILES} files reached.`)
-          return { files: [...files.values()], issues }
+        } else if (entry.isFile() && SOURCE_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
+          add(full, false)
         }
       }
     } catch {
       issues.push(`Could not read directory: ${relativeFile(cwd, dir) || '.'}`)
     }
   }
-  if (signal?.aborted) issues.push('File scan interrupted.')
+  if (workEnded(options)) issues.push('File scan interrupted by the work deadline or cancellation.')
   return { files: [...files.values()], issues }
 }
 
@@ -212,7 +207,7 @@ async function readSource(file: SourceFile, issues: string[], signal?: AbortSign
       issues.push(`Cannot inspect file within the ${MAX_FILE_BYTES}-byte limit: ${file.rel}`)
       return undefined
     }
-    const text = (await readFile(file.abs, { encoding: 'utf8', signal })).replace(/\r\n/g, '\n')
+    const text = await readFile(file.abs, { encoding: 'utf8', signal })
     if (!text.includes('\u0000')) return text
     issues.push(`Cannot inspect binary file: ${file.rel}`)
   } catch {
@@ -234,29 +229,41 @@ export async function discoverAndBatchMigrationTargets(options: ScopeOptions & {
   readonly allowEditTests: boolean
   readonly batchMaxFiles: number
   readonly batchMaxChars: number
+  readonly deferContent?: boolean
 }): Promise<DiscoverMigrationResult> {
   const { batchMaxFiles, batchMaxChars, signal } = options
   const matcher = compileMatcher(options.pattern, options.symbols)
-  const { files, issues } = await selectSources(options, matcher !== undefined || !options.files?.length)
+  const { files, issues } = await selectSources(options, matcher !== undefined || Boolean(options.reference) || !options.files?.length)
   const slices: MigrateFileSlice[] = []
+  const sizes: number[] = []
   const scopeFiles: string[] = []
   const fileCharLimit = Math.min(MAX_FULL_FILE_CHARS, batchMaxChars)
 
+  let references: ReadonlyMap<string, readonly number[]> | undefined
+  if (options.reference && !workEnded(options)) {
+    try {
+      references = findSymbolReferences({ cwd: options.cwd, reference: options.reference, files: files.map((file) => file.abs),
+        checkBudget() { if (workEnded(options)) throw new Error('Semantic discovery reached the work deadline.') } })
+    } catch (error) {
+      issues.push(error instanceof Error ? error.message : String(error))
+    }
+  }
+  if (options.reference && !references) return { filesScanned: files.length, discoveredFiles: [], scopeFiles: [], issues, batches: [] }
+
   for (const file of files) {
-    if (signal?.aborted) {
+    if (workEnded(options)) {
       issues.push('Target discovery interrupted.')
       break
     }
-    const text = await readSource(file, issues, signal)
-    if (text === undefined) continue
+    const referenceLines = references?.get(pathKey(file.abs))
+    if (references && !referenceLines && !file.explicit) continue
+    const raw = await readSource(file, issues, signal)
+    if (raw === undefined) continue
     scopeFiles.push(file.rel)
+    const text = raw.replace(/\r\n/g, '\n')
     if (!text) continue
-    const matchedLines = findMatchLines(text, matcher)
-    if (!file.explicit && (matcher ? matchedLines.length === 0 : isThinBarrel(text))) continue
-    if (slices.length >= MAX_TARGET_FILES) {
-      issues.push(`Migration target limit of ${MAX_TARGET_FILES} files reached.`)
-      break
-    }
+    const matchedLines = references ? referenceLines ?? [] : findMatchLines(text, matcher)
+    if (!file.explicit && ((references || matcher) ? matchedLines.length === 0 : isThinBarrel(text))) continue
 
     const lines = text.split('\n')
     const isComplete = lines.length <= MAX_FULL_FILE_LINES && text.length <= fileCharLimit
@@ -275,33 +282,51 @@ export async function discoverAndBatchMigrationTargets(options: ScopeOptions & {
       resolvedPath: file.abs,
       totalLines: lines.length,
       isComplete,
-      content,
-      matchedLines: matchedLines.slice(0, 20),
-      reason: file.explicit ? 'explicit target file' : `matched migration criteria (${matchedLines.length} lines)`,
+      content: options.deferContent ? '' : content,
+      matchedLines: options.deferContent ? matchedLines : matchedLines.slice(0, 20),
+      reason: file.explicit ? 'explicit target file' : `${references ? 'semantic reference' : 'matched migration criteria'} (${matchedLines.length} lines)`,
+      ...(options.deferContent ? { fingerprint: createHash('sha256').update(raw).digest('hex') } : {}),
     })
+    sizes.push(content.length)
   }
 
   const batches: MigrateBatch[] = []
   let current: MigrateFileSlice[] = []
   let currentChars = 0
-  for (const slice of slices) {
-    if (current.length > 0 && (current.length >= batchMaxFiles || currentChars + slice.content.length > batchMaxChars)) {
+  for (const [index, slice] of slices.entries()) {
+    const size = sizes[index]!
+    if (current.length > 0 && (current.length >= batchMaxFiles || currentChars + size > batchMaxChars)) {
       batches.push({ index: batches.length + 1, files: current })
       current = []
       currentChars = 0
     }
     current.push(slice)
-    currentChars += slice.content.length
+    currentChars += size
   }
   if (current.length) batches.push({ index: batches.length + 1, files: current })
 
   return {
-    filesScanned: scopeFiles.length,
+    filesScanned: references ? files.length : scopeFiles.length,
     discoveredFiles: slices.map((file) => file.file),
     scopeFiles,
     issues,
     batches,
   }
+}
+
+export async function loadMigrationBatch(cwd: string, batch: MigrateBatch, maxChars: number, signal: AbortSignal): Promise<MigrateBatch> {
+  const allowed = await createScopedFileResolver(cwd, batch.files.map((file) => file.resolvedPath))
+  const files: MigrateFileSlice[] = []
+  for (const file of batch.files) {
+    if (!file.fingerprint) { files.push(file); continue }
+    if (!await allowed(file.resolvedPath)) throw new Error(`Migration source path changed after discovery: ${file.file}`)
+    const raw = await readFile(file.resolvedPath, { encoding: 'utf8', signal })
+    if (createHash('sha256').update(raw).digest('hex') !== file.fingerprint) throw new Error(`Migration source changed after discovery: ${file.file}`)
+    const text = raw.replace(/\r\n/g, '\n')
+    const content = file.isComplete ? text : buildVerbatimWindows(text.split('\n'), file.matchedLines, Math.min(MAX_FULL_FILE_CHARS, maxChars)).content
+    files.push({ ...file, content, matchedLines: file.matchedLines.slice(0, 20) })
+  }
+  return { ...batch, files }
 }
 
 /** Count residual matches using the same file scope and regex semantics as discovery. */
@@ -316,13 +341,13 @@ async function countScopedMatches(options: ScopeOptions, scan: boolean): Promise
   let count = 0
   const hitFiles: string[] = []
   for (const file of files) {
-    if (options.signal?.aborted) {
+    if (workEnded(options)) {
       issues.push('Residual scan interrupted.')
       break
     }
     const text = await readSource(file, issues, options.signal)
     if (text === undefined) continue
-    const matches = text.match(matcher)?.length ?? 0
+    const matches = text.replace(/\r\n/g, '\n').match(matcher)?.length ?? 0
     if (matches > 0) {
       count += matches
       hitFiles.push(file.rel)

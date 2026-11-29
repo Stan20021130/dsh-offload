@@ -3,7 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { ResolvedOffloadConfig } from '../config.js'
 import { observeFilesInSession } from '../dsh/fs-observe.js'
-import { runLiveServerVerify, type LiveProbeSpec } from '../graphs/live-server/index.js'
+import { runLiveServerVerify, type LiveProbeSpec, type LiveServiceSpec } from '../graphs/live-server/index.js'
+import { planLiveServices } from '../graphs/live-server/server.js'
 import type { OffloadLlmClient } from '../llm/client.js'
 import { resolveOffloadToolContext, resolveOffloadToolCwd } from './context.js'
 
@@ -15,13 +16,40 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
   return defineTool({
     name: 'offload_live_server_verify',
     description:
-      'Boot a local HTTP server and run HTTP probes or existing project checks such as smoke tests and Playwright. Checks receive BASE_URL and PORT. The tool captures failures, can repair the server and restart it to re-run the same checks, and reports managed process shutdown, port release, and verified changes. Set maxIterations to 0 for verification only.',
+      'Boot a local service and optional ordered dependencies, run setup commands such as migrations or seed, then run HTTP probes or project checks such as Playwright. Reports readiness, shutdown, and port release for each service. Can repair and restart before repeating checks. Set maxIterations to 0 for verification only.',
     parameters: {
       startCommand: {
         type: 'string',
         required: true,
         description:
           'Command to start the local server (e.g. "node src/server.mjs" or "pnpm exec tsx src/index.ts"). Supports `{{PORT}}` placeholder and automatically receives `PORT` and `HOST=127.0.0.1` in env.',
+      },
+      services: {
+        type: 'array',
+        description: 'Dependencies in start order. All commands receive DSH_<NAME>_PORT and DSH_<NAME>_URL for each service. The primary service is named main.',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            name: { type: 'string', required: true, description: 'Unique name matching [a-zA-Z][a-zA-Z0-9_]*. The name main is reserved.' },
+            startCommand: { type: 'string', required: true, description: 'Foreground launch command. Receives PORT and HOST.' },
+            port: { type: 'integer', description: 'Optional fixed loopback port.' },
+            readiness: { type: 'string', enum: ['http', 'tcp'], description: 'Use tcp for non-HTTP services such as a database.' },
+            readyPath: { type: 'string', description: 'HTTP readiness path. Defaults to /.' },
+            readyStatus: { type: 'integer', description: 'Optional expected HTTP readiness status.' },
+            readyTimeoutMs: { type: 'integer', description: 'Optional readiness timeout in milliseconds.' },
+            setupCommands: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Run after earlier dependencies are ready and before this service starts.',
+            },
+          },
+        },
+      },
+      setupCommands: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Run after dependencies are ready and before the primary service starts. These repeat on each verification cycle.',
       },
       probes: {
         type: 'array',
@@ -30,6 +58,7 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
           type: 'object',
           additionalProperties: false,
           properties: {
+            service: { type: 'string', description: 'Named HTTP service to probe. Defaults to main.' },
             name: { type: 'string', description: 'Optional human-readable label for this probe.' },
             method: { type: 'string', description: 'HTTP method (default: "GET").' },
             path: { type: 'string', required: true, description: 'Relative path + optional query string (e.g. "/api/items").' },
@@ -132,6 +161,22 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
           stoppedCleanly: { type: 'boolean', required: true },
           processesStopped: { type: 'boolean', required: true },
           portReleased: { type: 'boolean', required: true },
+          services: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                name: { type: 'string', required: true },
+                port: { type: 'integer', required: true },
+                started: { type: 'boolean', required: true },
+                ready: { type: 'boolean', required: true },
+                processStopped: { type: 'boolean', required: true },
+                portReleased: { type: 'boolean', required: true },
+              },
+            },
+          },
           rolledBackAll: { type: 'boolean', required: true },
         },
       },
@@ -160,19 +205,25 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
       if (args.commandTimeoutMs !== undefined && (args.commandTimeoutMs < 1 || args.commandTimeoutMs > 2_147_483_647)) {
         throw new ToolArgsError(['`commandTimeoutMs` must be an integer from 1 to 2147483647.'])
       }
-      if (args.port !== undefined && (args.port < 1 || args.port > 65_535)) {
-        throw new ToolArgsError(['`port` must be an integer from 1 to 65535.'])
-      }
       if (rawProbes.length > 20) {
         throw new ToolArgsError(['`probes` supports at most 20 sequential probes per run'])
       }
+      const setupCommands = (args.setupCommands ?? []).map((command) => command.trim())
+      const services: LiveServiceSpec[] = (args.services ?? []).map((value) => {
+        const spec = value as LiveServiceSpec
+        return { ...spec, name: spec.name.trim(), startCommand: spec.startCommand.trim(),
+          setupCommands: spec.setupCommands?.map((command) => command.trim()),
+        }
+      })
 
       const probes: LiveProbeSpec[] = rawProbes.map((p, idx) => {
         const rec = p as Record<string, unknown>
         const path = typeof rec['path'] === 'string' ? rec['path'].trim() : ''
         if (!path) throw new ToolArgsError([`probes[${idx}].path must be a non-empty relative path`])
+        const service = typeof rec['service'] === 'string' ? rec['service'].trim() : undefined
         return {
           path,
+          ...(service !== undefined ? { service } : {}),
           ...(typeof rec['name'] === 'string' && rec['name'].trim() ? { name: rec['name'].trim() } : {}),
           ...(typeof rec['method'] === 'string' && rec['method'].trim() ? { method: rec['method'].trim() } : {}),
           ...(rec['headers'] && typeof rec['headers'] === 'object' ? { headers: rec['headers'] as Record<string, string> } : {}),
@@ -184,6 +235,11 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
           ...(typeof rec['timeoutMs'] === 'number' ? { timeoutMs: rec['timeoutMs'] } : {}),
         }
       })
+      try {
+        planLiveServices({ startCommand, services, setupCommands, probes, port: args.port, readyTimeoutMs: args.readyTimeoutMs })
+      } catch (error) {
+        throw new ToolArgsError([error instanceof Error ? error.message : String(error)])
+      }
 
       const effectiveCwd = resolve(resolveOffloadToolCwd(ctx, exec, args.cwd))
       let repairClient: Promise<OffloadLlmClient> | undefined
@@ -198,6 +254,8 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
         input: {
           cwd: effectiveCwd,
           startCommand,
+          services,
+          setupCommands,
           probes,
           commands,
           ...(args.commandTimeoutMs !== undefined ? { commandTimeoutMs: args.commandTimeoutMs } : {}),
@@ -219,6 +277,7 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
       })
 
       const stats = run.state.stats
+      const lifecycle = run.state.cleanupFailure ?? run.state.lastCycle
       return {
         report: run.state.report,
         resolved: stats?.resolved ?? false,
@@ -232,6 +291,7 @@ export function createOffloadLiveServerVerifyTool(ctx: Context, config: Resolved
         stoppedCleanly: stats?.stoppedCleanly ?? false,
         processesStopped: stats?.processesStopped ?? false,
         portReleased: stats?.portReleased ?? false,
+        services: [...(lifecycle?.services ?? [])],
         rolledBackAll: stats?.rolledBackAll ?? run.state.rolledBackAll,
       }
     },

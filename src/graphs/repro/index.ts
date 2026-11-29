@@ -4,7 +4,7 @@ import type { ResolvedOffloadConfig } from '../../config.js'
 import type { LlmTokenUsage, OffloadLlmClient } from '../../llm/client.js'
 import { isTestFilePath } from '../fix-loop/localize.js'
 import { restoreSnapshots } from '../fix-loop/patch.js'
-import type { CheckCommandResult } from '../fix-loop/types.js'
+import type { CheckCommandResult, FileSnapshot } from '../fix-loop/types.js'
 import { createScopedFileResolver, relativeFile } from '../scoped-files.js'
 import { runCommandRepro } from './command.js'
 import { parseReproPlan, REPRO_PLAN_PROMPT, type ReproPlan } from './plan.js'
@@ -46,7 +46,7 @@ export interface ReproResult {
   readonly modifiedFiles: readonly string[]
 }
 
-const JS_EXTENSIONS = new Set(['.js', '.mjs', '.cjs'])
+const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx'])
 
 /** Reproduce a functional assertion, then reuse the existing repair graph. */
 export async function runReproAndFix(options: {
@@ -78,9 +78,9 @@ export async function runReproAndFix(options: {
   const targets = [...new Set([entryFile, ...(input.targetFiles ?? []).map((file) => resolve(cwd, file))])]
   const resolveAllowedFile = await createScopedFileResolver(cwd, targets)
   for (const path of targets) {
-    if (!JS_EXTENSIONS.has(extname(path).toLowerCase()) || isTestFilePath(relativeFile(cwd, path))
+    if (!SOURCE_EXTENSIONS.has(extname(path).toLowerCase()) || (path === entryFile && /\.tsx$/i.test(path)) || isTestFilePath(relativeFile(cwd, path))
       || !await resolveAllowedFile(path) || !(await stat(path)).isFile()) {
-      throw new Error(`Expected a local JavaScript implementation file: ${relativeFile(cwd, path)}`)
+      throw new Error(`Expected a supported local implementation file: ${relativeFile(cwd, path)}`)
     }
   }
   const commands = (input.commands ?? []).map((command) => command.trim()).filter(Boolean)
@@ -165,7 +165,7 @@ export async function runReproAndFix(options: {
     summaryLines: [result.detail],
   })
 
-  const originals = new Map<string, string>()
+  const originals = new Map<string, FileSnapshot>()
   const caseJson = JSON.stringify(plan)
   const repairGoal = `${goal.slice(0, 3_000)}\nVerified reproduction case: ${caseJson.slice(0, 2_800)}\nImplement the general behavior described by the goal.`
   let run

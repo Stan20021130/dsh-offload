@@ -1,6 +1,6 @@
 import type { ResolvedOffloadConfig } from '../../config.js'
 import type { LlmTokenUsage, OffloadLlmClient } from '../../llm/client.js'
-import { runFixLoop, runChecksSequentially, type CheckCommandResult, type FixLoopGraphDeps } from '../fix-loop/index.js'
+import { runFixLoop, runChecksSequentially, type CheckCommandResult, type FileSnapshot, type FixLoopGraphDeps } from '../fix-loop/index.js'
 
 export const REPRO_TITLE = 'Offload Repro and Fix'
 export const EMPTY_USAGE: LlmTokenUsage = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, reasoningTokens: 0 }
@@ -21,7 +21,7 @@ export function repairReproducedCase(options: {
   readonly goal: string
   readonly targets: readonly string[]
   readonly resolveAllowedFile: NonNullable<FixLoopGraphDeps['verification']>['resolveAllowedFile']
-  readonly originals: Map<string, string>
+  readonly originals: Map<string, FileSnapshot>
   readonly baseline: CheckCommandResult
   readonly replay: (signal: AbortSignal, deadlineAtMs: number) => Promise<CheckCommandResult>
   readonly replaySummary: string

@@ -101,7 +101,7 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
         order: 2380,
         interpolate: false,
         text: ({ scope }) => ctx.tools.get('offload_repro_and_fix', scope as never) === undefined ? ''
-          : 'When asked to repair an intermittent project test, use offload_repro_and_fix with reproCommand. For a local JavaScript functional defect, supply entryFile. Give the expected behavior and suspected implementation files. For an intermittent test, pass the existing testFile and a regressionCommand that reports individual test results when a new regression may be needed. Use offload_fix_loop for ordinary consistently failing checks.',
+          : 'Use offload_repro_and_fix with reproCommand for an intermittent project test. Pass the existing testFile and a regressionCommand that reports individual test results when a deterministic regression may be needed. For a local JavaScript or TypeScript function, class, or factory defect, supply entryFile, the expected behavior and suspected implementation files. Use offload_fix_loop for consistently failing project checks.',
       }))
       ctx.effect(() =>
         systemPrompt.section!({
@@ -111,7 +111,7 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
           text: ({ scope }) =>
             ctx.tools.get('offload_fix_loop', scope as never) === undefined
               ? ''
-              : 'Use offload_fix_loop for project verification or repair. Supply a named preset from .dsh-offload.json in the project directory or the exact commands. Use mode verify when the request is to check and report. Use mode repair when the task authorizes fixes. Finish directly from a receipt that covers the requested scope.',
+              : 'Use offload_fix_loop with a verification preset or exact commands. Select mode verify to check and report, repair for failing checks, or change to implement a requested change on a passing baseline. In change mode, supply goal and targetFiles. Pass exact fileOperations when the task authorizes creating, deleting, or renaming files. When asked to add tests, set allowEditTests and prefer the existing test files. Finish from a receipt that covers the requested checks.',
         }),
       )
       ctx.effect(() =>
@@ -122,7 +122,7 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
           text: ({ scope }) =>
             ctx.tools.get('offload_refactor_migrate', scope as never) === undefined
               ? ''
-              : 'Use offload_refactor_migrate IMMEDIATELY on Turn 1 — do NOT pre-grep or pre-read all target files into the main session first — when applying a consistent semantic refactor, API/helper migration, or contract update across 3+ files and verifying with build/typecheck/test commands. It discovers all matching files deterministically (0-Token via pattern/symbols + scopeHints + optional excludeFiles) and reads them inside the sub-graph. Read at most 1 reference/helper file first ONLY if the new API signature is not already specified. Skip it for 1-2 file edits (use edit directly) or when a failing check already lists all errors (use offload_fix_loop directly). Combine multiple vitest test paths into ONE command inside `commands`. When its RESOLVED receipt covers the requested verification scope, answer directly from the reported migrated files, residual match count, and snapshot diff without re-reading or re-running checks.',
+              : 'Use offload_refactor_migrate for a consistent API migration or contract change across 3+ files. Give the rule, scope, and verification commands. Supply reference with declarationFile and exportName to trace a TypeScript export across packages. Otherwise use files, pattern, or symbols. The tool reads selected files by batch. When its RESOLVED receipt covers the requested verification, use that receipt and snapshot diff to conclude.',
         }),
       )
       ctx.effect(() =>
@@ -133,7 +133,7 @@ export function apply(ctx: Context, rawConfig: OffloadPluginConfig = {}): void {
           text: ({ scope }) =>
             ctx.tools.get('offload_live_server_verify', scope as never) === undefined
               ? ''
-              : 'Use offload_live_server_verify when the request needs a local HTTP server for endpoint checks, smoke tests, or Playwright. Pass HTTP probes and/or the project’s existing test commands. Commands should use the injected BASE_URL for the managed server. Set maxIterations to 0 for verification only. When the receipt covers the requested checks, report its results, cleanup evidence, and any fixes directly.',
+              : 'Use offload_live_server_verify for endpoint, smoke, or Playwright checks. Pass ordered services for database, cache, or API dependencies. Run seeds and migrations with setupCommands before the service that needs them. HTTP probes can name a service, and project checks receive BASE_URL. Set maxIterations to 0 for verification only. Report the checks, per-service cleanup, and any fixes from the receipt.',
         }),
       )
     }

@@ -5,6 +5,7 @@ import type { ResolvedOffloadConfig } from '../config.js'
 import type { RecentFailedCheckCache } from '../dsh/failure-router.js'
 import { observeFilesInSession } from '../dsh/fs-observe.js'
 import { runFixLoop } from '../graphs/fix-loop/index.js'
+import type { FileOperation } from '../graphs/fix-loop/types.js'
 import type { OffloadLlmClient } from '../llm/client.js'
 import { loadCheckPreset } from './check-presets.js'
 import { resolveOffloadToolContext, resolveOffloadToolCwd } from './context.js'
@@ -22,7 +23,7 @@ export function createOffloadFixLoopTool(
     name: 'offload_fix_loop',
     description:
       'Run project checks or repair failures in a sequential loop with rollback. '
-      + 'Choose explicit commands or a project preset. Use verify mode for requests to run checks and report results. '
+      + 'Choose explicit commands or a project preset. Use verify mode to check and report, and change mode to make requested edits even when the checks pass. '
       + 'Finish directly from a passing receipt that covers the requested scope.',
     parameters: {
       commands: {
@@ -36,8 +37,8 @@ export function createOffloadFixLoopTool(
       },
       mode: {
         type: 'string',
-        enum: ['verify', 'repair'] as const,
-        description: '"verify" runs checks and reports results. "repair" also repairs failures. Presets default to verify and explicit commands default to repair.',
+        enum: ['verify', 'repair', 'change'] as const,
+        description: 'Verify checks, repair failures, or implement a requested change even on a passing baseline. Presets default to verify and explicit commands default to repair.',
       },
       goal: {
         type: 'string',
@@ -47,6 +48,18 @@ export function createOffloadFixLoopTool(
         type: 'array',
         items: { type: 'string' },
         description: 'Optional relative paths of suspected implementation files (automatically inferred from failing stacks & imports if omitted).',
+      },
+      focusedCommands: {
+        type: 'object', additionalProperties: true,
+        description: 'Optional fast check commands keyed by workspace-relative failing test file. Always followed by the full check suite.',
+      },
+      fileOperations: {
+        type: 'array', description: 'Exact set of required and authorized creations, deletions or renames. A rename needs file (source) and to (destination).',
+        items: { type: 'object', additionalProperties: false, properties: {
+          op: { type: 'string', enum: ['create', 'delete', 'rename'] as const, required: true },
+          file: { type: 'string', required: true },
+          to: { type: 'string' },
+        } },
       },
       allowEditTests: {
         type: 'boolean',
@@ -94,6 +107,18 @@ export function createOffloadFixLoopTool(
 
       const effectiveCwd = resolve(resolveOffloadToolCwd(ctx, exec, args.cwd))
       const mode = args.mode ?? (preset === undefined ? 'repair' : 'verify')
+      if (mode === 'change' && !args.goal?.trim()) throw new ToolArgsError(['Change mode requires a non-empty goal.'])
+      const fileOperations: FileOperation[] = (args.fileOperations ?? []).map(({ op, file, to }) => {
+        if (!file.trim() || (op === 'rename' ? !to?.trim() : to !== undefined)) {
+          throw new ToolArgsError(['Each file operation needs a file. Supply to only for a rename.'])
+        }
+        return op === 'rename' ? { op, file, to: to! } : { op, file }
+      })
+      const focusedCommands: Record<string, string> = Object.create(null)
+      for (const [file, command] of Object.entries(args.focusedCommands ?? {})) {
+        if (typeof command !== 'string' || !command.trim()) throw new ToolArgsError(['focusedCommands values must be non-empty commands.'])
+        focusedCommands[file] = command.trim()
+      }
       const commands = preset === undefined
         ? (args.commands ?? []).map((command) => command.trim()).filter(Boolean)
         : await loadCheckPreset(effectiveCwd, preset, exec.signal)
@@ -121,13 +146,15 @@ export function createOffloadFixLoopTool(
           mode,
           ...(args.goal ? { goal: args.goal } : {}),
           ...(args.targetFiles && args.targetFiles.length > 0 ? { targetFiles: args.targetFiles } : {}),
+          ...(fileOperations.length ? { fileOperations } : {}),
+          ...(Object.keys(focusedCommands).length ? { focusedCommands } : {}),
           allowEditTests: args.allowEditTests ?? false,
           ...(args.maxIterations !== undefined ? { maxIterations: args.maxIterations } : {}),
-          observeFiles: (paths) => observeFilesInSession(ctx, exec, paths, effectiveCwd),
+          observeFiles: (paths, deleted) => observeFilesInSession(ctx, exec, paths, effectiveCwd, deleted),
           ...(initialCachedChecks && initialCachedChecks.size > 0 ? { initialCachedChecks } : {}),
         },
         config,
-        llmClient: mode === 'repair' ? getRepairClient : undefined,
+        llmClient: mode === 'verify' ? undefined : getRepairClient,
         signal: exec.signal,
         startedAtMs,
       })

@@ -1,5 +1,5 @@
-import { realpath } from 'node:fs/promises'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { lstat, realpath } from 'node:fs/promises'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 
 export function pathKey(path: string): string {
   return process.platform === 'win32' ? path.toLowerCase() : path
@@ -32,4 +32,26 @@ export async function createScopedFileResolver(cwd: string, files: readonly stri
       return undefined
     }
   }
+}
+
+/** Resolve a workspace file without traversing symlinks or junctions, including new destinations. */
+export async function workspaceWritePath(cwd: string, file: string): Promise<string | undefined> {
+  const absolute = resolve(cwd, file)
+  const rel = relativeFile(cwd, absolute)
+  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel) || /(?:^|\/)(?:node_modules|\.git)(?:\/|$)/i.test(rel)) return undefined
+  const root = resolve(cwd)
+  const physical = await realpath(root)
+  for (let path = absolute; relative(root, path) !== ''; path = dirname(path)) {
+    try {
+      const entry = await lstat(path)
+      if (entry.isSymbolicLink() || (path === absolute ? !entry.isFile() : !entry.isDirectory())) return undefined
+      if (!await isPhysicalPath(root, physical, path)) return undefined
+      return absolute
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOTDIR') return undefined
+      if (code !== 'ENOENT') throw error
+    }
+  }
+  return absolute
 }

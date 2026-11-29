@@ -451,10 +451,10 @@ function parsePytestPython(lines: readonly string[]): ParsedError[] {
 function parseGo(lines: readonly string[]): ParsedError[] {
   const results: ParsedError[] = []
   // Compiler error: ./pkg/foo.go:19:12: undefined: Bar
-  const goCompileRe = /^([^\s:]+\.go):(\d+):(\d+):\s*(.+)$/
+  const goCompileRe = /^((?:[A-Za-z]:)?[^:]+\.go):(\d+):(\d+):\s*(.+)$/
   // Test failure: --- FAIL: TestFoo (0.01s) followed by indented `    foo_test.go:42: message`
   const goTestFailRe = /^---\s+FAIL:\s+(\S+)/
-  const goTestLocRe = /^\s+([^\s:]+\.go):(\d+):\s*(.+)$/
+  const goTestLocRe = /^\s+((?:[A-Za-z]:)?[^:]+\.go):(\d+):\s*(.+)$/
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? ''
@@ -579,7 +579,7 @@ function parseJava(lines: readonly string[]): ParsedError[] {
   // javac / gradle: /path/Foo.java:42: error: cannot find symbol
   const javacRe = /^(.+?\.java):(\d+):\s*error:\s*(.+)$/
   // JVM exception: Caused by: java.lang.NullPointerException: msg
-  const jvmExcRe = /^(?:Caused by:\s+)?([a-z0-9_.]*(?:Exception|Error))(?::\s*(.*))?$/
+  const jvmExcRe = /^(?:\[ERROR\]\s+)?(?:Caused by:\s+)?([A-Za-z0-9_.$]*(?:Exception|Error))(?::\s*(.*))?$/
   const jvmFrameRe = /^\s*at\s+([a-zA-Z0-9_.$]+)\(([^():]+\.java):(\d+)\)/
 
   for (let i = 0; i < lines.length; i++) {
@@ -610,22 +610,46 @@ function parseJava(lines: readonly string[]): ParsedError[] {
         const next = lines[j] ?? ''
         if (excerpt.length < 8) excerpt.push(next)
         const fr = jvmFrameRe.exec(next)
-        if (fr?.[1] && fr[2] && fr[3] && !/^(?:java|javax|sun|jdk|org\.junit|org\.springframework|org\.apache)\./.test(fr[1])) {
-          location = { file: fr[2], line: Number(fr[3]) }
+        if (fr?.[1] && fr[2] && fr[3] && !/^(?:java|javax|sun|jdk|org\.junit|org\.opentest4j|org\.springframework|org\.apache\.maven)\./.test(fr[1])) {
+          const pkg = fr[1].split('.').slice(0, -2)
+          location = { file: [...pkg, fr[2]].join('/'), line: Number(fr[3]) }
           break
         }
       }
+      const category = /Assertion(?:Failed)?Error$/.test(exc[1]) ? 'test-assertion' : 'runtime-exception'
       results.push({
         toolchain: 'java',
-        category: 'runtime-exception',
+        category,
         code: exc[1].split('.').at(-1),
         message: exc[2] ? `${exc[1]}: ${exc[2].trim()}` : exc[1],
         ...(location ? { location } : {}),
         excerpt: excerpt.join('\n').trim(),
-        priority: priorityForCategory('runtime-exception'),
+        priority: priorityForCategory(category),
         order: i,
       })
     }
+  }
+  return results
+}
+
+/** GCC, Clang, and MSVC source diagnostics. */
+function parseCpp(lines: readonly string[]): ParsedError[] {
+  const results: ParsedError[] = []
+  const gcc = /^(.+\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+)):(\d+)(?::(\d+))?:\s*(?:fatal )?error:\s*(.+)$/i
+  const msvc = /^(.+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx))\((\d+)(?:,(\d+))?\)\s*:\s*(?:fatal )?error ((?:C|LNK)\d+):\s*(.+)$/i
+  for (const [order, line] of lines.entries()) {
+    const native = msvc.exec(line.trim())
+    const match = native ?? gcc.exec(line.trim())
+    if (!match) continue
+    const message = (native ? match[5] : match[4])!.trim()
+    const category = /not found|no such file|cannot open include/i.test(message) ? 'dependency-import'
+      : /syntax|expected|unexpected/i.test(message) ? 'syntax' : 'type'
+    results.push({
+      toolchain: 'cpp', category, message,
+      ...(native ? { code: native[4] } : {}),
+      location: { file: normalizePath(match[1]!), line: Number(match[2]), column: match[3] ? Number(match[3]) : undefined },
+      excerpt: line.trim(), order, priority: priorityForCategory(category),
+    })
   }
   return results
 }
@@ -734,6 +758,7 @@ export function parseAndClusterErrors(cleanedOutput: string, maxClusters = 6): P
     ...parseGo(lines),
     ...parseRust(lines),
     ...parseJava(lines),
+    ...parseCpp(lines),
   ]
 
   const allErrors = specialized.length > 0 ? specialized : parseGeneric(lines)

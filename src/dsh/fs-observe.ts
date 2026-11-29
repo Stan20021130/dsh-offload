@@ -38,6 +38,7 @@ export async function observeFilesInSession(
   exec: ToolExecution,
   filePaths: readonly string[],
   fallbackCwd?: string,
+  deletedPaths: readonly string[] = [],
 ): Promise<ReadonlySet<string>> {
   const observed = new Set<string>()
   if (filePaths.length === 0) return observed
@@ -58,6 +59,7 @@ export async function observeFilesInSession(
   }
 
   const unique = [...new Set(filePaths)]
+  const deleted = new Set(deletedPaths)
   await Promise.all(
     unique.map(async (filePath) => {
       try {
@@ -66,11 +68,11 @@ export async function observeFilesInSession(
           signal: exec.signal,
         })
         const info = await fsService.stat(target, exec.signal)
-        if (!info || info.type !== 'file') return
+        if (deleted.has(filePath) ? info !== undefined : info?.type !== 'file') return
         ;(ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit(
           'fs/observed',
           target,
-          { kind: 'present', version: info.version },
+          info ? { kind: 'present', version: info.version } : { kind: 'absent' },
           exec,
         )
         observed.add(filePath)

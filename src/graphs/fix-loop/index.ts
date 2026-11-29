@@ -15,6 +15,8 @@ export type {
   AppliedFileRecord,
   CheckCommandResult,
   FailingAssertionItem,
+  FileOperation,
+  FileSnapshot,
   FixLoopAttempt,
   FixLoopInput,
   FixLoopState,
@@ -23,6 +25,7 @@ export type {
   LlmPatchProposal,
   LocalizedSourceFile,
   ProposedEdit,
+  ProposedFileChange,
 } from './types.js'
 
 export interface RunFixLoopOptions {
@@ -36,6 +39,9 @@ export interface RunFixLoopOptions {
 
 /** Run the sequential, cyclic, transactional `offload_fix_loop` StateGraph end-to-end. */
 export async function runFixLoop(options: RunFixLoopOptions): Promise<GraphRunResult<FixLoopState>> {
+  if (options.input.mode === 'change' && (!options.input.goal?.trim() || !options.input.commands.some((cmd) => cmd.trim()))) {
+    throw new Error('Change mode requires a goal and verification commands.')
+  }
   const startedAtMs = options.startedAtMs ?? performance.now()
   const maxIterations = options.input.mode === 'verify' ? 0 : Math.max(
     options.verification ? 0 : 1,

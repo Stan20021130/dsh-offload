@@ -343,4 +343,103 @@ describe('Sequential transactional offload_live_server_verify StateGraph', () =>
       await once(occupying.close(), 'close')
     }
   })
+
+  it('starts TCP storage, seeds it before the API, then verifies the API and frontend and releases every port', async () => {
+    const files = {
+      'store.mjs': [
+        'import { createServer } from "node:net"',
+        'let value = "empty"',
+        'createServer((socket) => socket.on("data", (data) => {',
+        '  const request = data.toString()',
+        '  if (request.startsWith("SET ")) { value = request.slice(4); socket.end("OK") }',
+        '  else socket.end(value)',
+        '})).listen(Number(process.env.PORT), process.env.HOST)',
+      ].join('\n'),
+      'client.mjs': [
+        'import { connect } from "node:net"',
+        'export async function query(message) {',
+        '  const socket = connect(Number(process.env.DSH_DB_PORT), process.env.HOST, () => socket.write(message))',
+        '  let value = ""',
+        '  for await (const chunk of socket) value += chunk',
+        '  return value',
+        '}',
+      ].join('\n'),
+      'seed.mjs': [
+        'import assert from "node:assert/strict"',
+        'import { query } from "./client.mjs"',
+        'assert.equal(new URL(process.env.DSH_DB_URL).protocol, "tcp:")',
+        'assert.equal(await query("SET invoice-42"), "OK")',
+      ].join('\n'),
+      'api.mjs': [
+        'import { createServer } from "node:http"',
+        'import { query } from "./client.mjs"',
+        'createServer(async (_req,res) => res.end(await query("GET"))).listen(Number(process.env.PORT), process.env.HOST)',
+      ].join('\n'),
+      'prepare-web.mjs': [
+        'import assert from "node:assert/strict"',
+        'assert.equal(process.env.BASE_URL, process.env.DSH_MAIN_URL)',
+        'assert.equal(await (await fetch(process.env.DSH_API_URL)).text(), "invoice-42")',
+      ].join('\n'),
+      'web.mjs': [
+        'import { createServer } from "node:http"',
+        'createServer(async (_req,res) => {',
+        '  const body = await (await fetch(process.env.DSH_API_URL)).text()',
+        '  res.end("frontend: " + body)',
+        '}).listen(Number(process.argv[2]), process.env.HOST)',
+      ].join('\n'),
+    }
+    for (const [path, source] of Object.entries(files)) await writeFile(join(workDir, path), source)
+
+    const { state } = await runLiveServerVerify({
+      input: {
+        cwd: workDir, startCommand: 'node web.mjs {{PORT}}',
+        services: [
+          { name: 'db', startCommand: 'node store.mjs', readiness: 'tcp' },
+          { name: 'api', startCommand: 'node api.mjs', readyPath: '/health', readyStatus: 200, setupCommands: ['node seed.mjs'] },
+        ],
+        setupCommands: ['node prepare-web.mjs'],
+        probes: [
+          { service: 'api', path: '/invoice', expectStatus: 200, expectBodyContains: ['invoice-42'] },
+          { path: '/', expectStatus: 200, expectBodyContains: ['frontend: invoice-42'] },
+        ],
+        goal: 'Serve the seeded invoice through the API and frontend.', maxIterations: 0,
+      },
+      config: resolveOffloadConfig(),
+    })
+    expect(state.stats).toMatchObject({ resolved: true, probesPassed: 2, stoppedCleanly: true, llmCalls: 0 })
+    expect(state.lastCycle?.setupResults?.map(({ command, passed }) => [command, passed]))
+      .toEqual([['node seed.mjs', true], ['node prepare-web.mjs', true]])
+    expect(state.lastCycle?.services?.map((service) => service.name)).toEqual(['db', 'api', 'main'])
+    const ports = new Set<number>()
+    for (const service of state.lastCycle?.services ?? []) {
+      expect(service).toMatchObject({ started: true, ready: true, processStopped: true, portReleased: true })
+      expect(await canBindPort(service.port)).toBe(true)
+      ports.add(service.port)
+    }
+    expect(ports.size).toBe(3)
+    expect(state.report).toContain('PASS api / GET /invoice')
+  })
+
+  it('stops ready dependencies and skips later stages when a migration fails', async () => {
+    await writeFile(join(workDir, 'store.mjs'), 'import { createServer } from "node:net"; createServer((s) => s.end()).listen(Number(process.env.PORT), process.env.HOST)')
+    await writeFile(join(workDir, 'migrate.mjs'), 'console.error("migration rejected"); process.exitCode = 17\n')
+    const { state } = await runLiveServerVerify({
+      input: {
+        cwd: workDir, startCommand: 'node never-started.mjs',
+        services: [{ name: 'db', startCommand: 'node store.mjs', readiness: 'tcp' }],
+        setupCommands: ['node migrate.mjs'], probes: [{ path: '/' }], goal: 'Apply the database migration.',
+        maxIterations: 0,
+      },
+      config: resolveOffloadConfig(),
+    })
+    expect(state.stats).toMatchObject({ resolved: false, probesPassed: 0, stoppedCleanly: true, llmCalls: 0 })
+    expect(state.lastCycle?.setupResults).toMatchObject([{ passed: false, exitCode: 17 }])
+    expect(state.lastCycle?.services).toMatchObject([
+      { name: 'db', ready: true, started: true, processStopped: true, portReleased: true },
+      { name: 'main', ready: false, started: false, portReleased: true },
+    ])
+    expect(await canBindPort(state.lastCycle!.services![0]!.port)).toBe(true)
+    expect(state.report).toContain('migration rejected')
+    expect(state.report).toContain('PENDING GET /')
+  })
 })

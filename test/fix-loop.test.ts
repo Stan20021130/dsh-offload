@@ -1,6 +1,6 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_OFFLOAD_MODEL, resolveOffloadConfig } from '../src/config.js'
 import {
@@ -12,6 +12,13 @@ import {
   type CheckCommandResult,
 } from '../src/graphs/fix-loop/index.js'
 import type { OffloadLlmClient } from '../src/llm/client.js'
+
+function failure(command: string, rawOutput: string): CheckCommandResult {
+  return {
+    command, rawOutput, passed: false, exitCode: 1, timedOut: false, signalName: null,
+    durationMs: 0, failureScore: 1, summaryLines: [],
+  }
+}
 
 describe('Sequential transactional offload_fix_loop StateGraph', () => {
   let workDir: string
@@ -412,6 +419,202 @@ describe('Sequential transactional offload_fix_loop StateGraph', () => {
     ).toBe('pytest -q tests/test_b.py')
 
     expect(synthesizeFastTestCommand(['pnpm exec tsc --noEmit', 'pnpm test'], 'src/a.test.ts')).toBeUndefined()
+  })
+
+  it('uses the nearest inherited tsconfig and follows a workspace alias through a barrel', async () => {
+    const pkg = 'packages/accounts'
+    await mkdir(join(workDir, pkg, 'src/tests'), { recursive: true })
+    await mkdir(join(workDir, pkg, 'src/codec'))
+    await writeFile(join(workDir, 'tsconfig.json'), '{"compilerOptions":{"paths":{"@/*":["./src/utils/*"]}}}')
+    await writeFile(join(workDir, 'src/utils/codec.ts'), 'export const encode = () => "wrong project"')
+    await writeFile(join(workDir, pkg, 'tsconfig.json'), '{"extends":"./tsconfig.paths.json"}')
+    await writeFile(join(workDir, pkg, 'tsconfig.paths.json'), '{"compilerOptions":{"baseUrl":"./src","paths":{"@/*":["*"]}}}')
+    await writeFile(join(workDir, pkg, 'src/codec/index.ts'), 'export { encode } from "./encode.js"\n')
+    await writeFile(join(workDir, pkg, 'src/codec/encode.ts'), 'export const encode = () => "from accounts"\n')
+    await writeFile(join(workDir, pkg, 'src/tests/codec.test.ts'), 'import { encode } from "@/codec"\nexpect(encode()).toBe("encoded")\n')
+
+    const command = `pnpm -C ${pkg} exec vitest run`
+    const file = `${pkg}/src/tests/codec.test.ts`
+    const localized = await localizeFailures({ cwd: workDir, checkResults: [
+      failure(command, ' FAIL  src/tests/codec.test.ts > encoding\nAssertionError: expected "encoded"\n ❯ src/tests/codec.test.ts:2:1'),
+    ] })
+    expect(localized.testContextFiles[0]?.file).toBe(file)
+    expect(localized.implFiles[0]?.file).toBe(`${pkg}/src/codec/encode.ts`)
+    expect(localized.implFiles.map((item) => item.file)).not.toContain('src/utils/codec.ts')
+    expect(synthesizeFastTestCommand([command], file, workDir)).toBe(`${command} src/tests/codec.test.ts`)
+  })
+
+  it('locates workspace Go package imports, Rust modules, Python src layouts, and qualified Java tests', async () => {
+    const sources = {
+      'goapp/go.mod': 'module example.org/goapp\n',
+      'goapp/internal/billing/money.go': 'package billing\nfunc Total() int { return 0 }\n',
+      'goapp/checks/billing_test.go': 'package checks\nimport "example.org/goapp/internal/billing"\n',
+      'rustapp/Cargo.toml': '[package]\nname = "rustapp"\nversion = "0.1.0"\n',
+      'rustapp/tests/ledger.rs': 'mod shared;\nuse rustapp::ledger::total;\n',
+      'rustapp/tests/shared.rs': 'pub fn total() -> u32 { 0 }\n',
+      'rustapp/src/ledger.rs': 'pub fn total() -> u32 { 0 }\n',
+      'pyapp/pyproject.toml': '[project]\nname = "pyapp"\n',
+      'pyapp/src/shop/ledger.py': 'def total(): return 0\n',
+      'pyapp/tests/test_ledger.py': 'from shop.ledger import total\nassert total() == 1\n',
+      'javaapp/pom.xml': '<project/>\n',
+      'javaapp/src/main/java/example/billing/Order.java': 'package example.billing;\nclass Order {}\n',
+      'javaapp/src/test/java/example/consumer/InvoiceTest.java': 'import example.billing.Order;\nclass InvoiceTest {}\n',
+      'other/src/test/java/other/InvoiceTest.java': 'class InvoiceTest {}\n',
+    }
+    for (const [file, source] of Object.entries(sources)) {
+      const path = join(workDir, file)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, source)
+    }
+    const cases = [
+      {
+        command: 'go -C goapp test -race ./...',
+        raw: '--- FAIL: TestBilling (0.00s)\n    billing_test.go:2: expected 1 got 0\nFAIL',
+        testFile: 'goapp/checks/billing_test.go', impl: 'goapp/internal/billing/money.go',
+        fast: 'go -C goapp test -race ./checks',
+      },
+      {
+        command: 'python -m pytest -q pyapp/tests',
+        raw: 'FAILED pyapp/tests/test_ledger.py::test_ledger - AssertionError: expected 1',
+        testFile: 'pyapp/tests/test_ledger.py', impl: 'pyapp/src/shop/ledger.py',
+        fast: 'python -m pytest -q pyapp/tests/test_ledger.py',
+      },
+      {
+        command: 'mvn -q test',
+        raw: 'org.opentest4j.AssertionFailedError: expected: <2> but was: <1>\n  at org.junit.jupiter.api.Assertions.fail(Assertions.java:3)\n  at example.consumer.InvoiceTest.total(InvoiceTest.java:2)',
+        testFile: 'javaapp/src/test/java/example/consumer/InvoiceTest.java', impl: 'javaapp/src/main/java/example/billing/Order.java',
+        fast: 'mvn -q test -f javaapp/pom.xml -Dtest=example.consumer.InvoiceTest',
+      },
+    ]
+    for (const item of cases) {
+      const localized = await localizeFailures({ cwd: workDir, checkResults: [failure(item.command, item.raw)] })
+      expect(localized.testContextFiles.map((file) => file.file), item.command).toContain(item.testFile)
+      expect(localized.implFiles.map((file) => file.file), item.command).toContain(item.impl)
+      expect(synthesizeFastTestCommand([item.command], item.testFile, workDir)).toBe(item.fast)
+    }
+    const rust = await localizeFailures({
+      cwd: workDir, checkResults: [failure('cargo test --workspace', 'error[E0308]: mismatched types\n --> rustapp/tests/ledger.rs:1:1\n')],
+    })
+    expect(rust.testContextFiles.map((item) => item.file)).toContain('rustapp/tests/ledger.rs')
+    expect(rust.implFiles.map((item) => item.file)).toContain('rustapp/src/ledger.rs')
+    expect(rust.implFiles.map((item) => item.file)).not.toContain('rustapp/tests/shared.rs')
+    expect(synthesizeFastTestCommand(['cargo test --workspace --locked'], 'rustapp/tests/ledger.rs', workDir))
+      .toBe('cargo test --locked --manifest-path rustapp/Cargo.toml --test ledger')
+  })
+
+  it('follows a C++ include and uses an explicit focused command before the full suite', async () => {
+    await mkdir(join(workDir, 'native/tests'), { recursive: true })
+    await mkdir(join(workDir, 'native/include/project'), { recursive: true })
+    await writeFile(join(workDir, 'native/tests/check.cpp'), '#include <project/math.hpp>\nint main() { return answer(); }\n')
+    await writeFile(join(workDir, 'native/include/project/math.hpp'), 'inline int answer() { return 42; }\n')
+    await writeFile(join(workDir, 'verify.mjs'), [
+      'import { appendFileSync, readFileSync } from "node:fs"',
+      'appendFileSync("runs.log", process.argv[2] + "\\n")',
+      'if (readFileSync("native/include/project/math.hpp","utf8").includes("return 42;")) {',
+      '  console.error("tests/check.cpp(2,8): error C2338: expected zero")',
+      '  process.exit(1)',
+      '}',
+    ].join('\n'))
+    const complete = vi.fn().mockResolvedValue({ model: 'fixture', text: JSON.stringify({
+      analysis: 'Return success.', edits: [
+        { file: 'native/include/project/math.hpp', old_string: 'return 42;', new_string: 'return 0;' },
+      ],
+    }) })
+    const { state } = await runFixLoop({
+      input: { cwd: workDir, commands: ['node verify.mjs full'], focusedCommands: { './native/tests/check.cpp': 'node verify.mjs focused' } },
+      config: resolveOffloadConfig(), llmClient: { label: 'fixture', complete },
+    })
+    expect(state.allPassed).toBe(true)
+    expect(complete.mock.calls[0]?.[0].prompt).toContain('native/include/project/math.hpp')
+    expect(await readFile(join(workDir, 'runs.log'), 'utf8')).toBe('full\nfocused\nfull\n')
+  })
+
+  it.each([true, false])('validates a structural change on a passing baseline and restores it if checks fail (keep=%s)', async (keep) => {
+    await writeFile(join(workDir, 'src/legacy.mjs'), 'export const value = 7\r\n')
+    await writeFile(join(workDir, 'src/stale.mjs'), '// To remove\n')
+    await writeFile(join(workDir, 'src/index.mjs'), 'export { value } from "./legacy.mjs"\n')
+    const test = [
+      'import assert from "node:assert/strict"',
+      'import { existsSync } from "node:fs"',
+      'import { value } from "./index.mjs"',
+      'assert.equal(value, 7)',
+      '// ADD CASES',
+    ].join('\n')
+    await writeFile(join(workDir, 'src/index.test.mjs'), test)
+    const fileOperations = [
+      { op: 'rename', file: 'src/legacy.mjs', to: 'src/modules/constants.mjs' },
+      { op: 'create', file: 'src/modules/helpers/check.mjs' },
+      { op: 'delete', file: 'src/stale.mjs' },
+    ] as const
+    const complete = vi.fn().mockResolvedValue({ model: 'fixture', text: JSON.stringify({
+      analysis: 'Move the implementation and append a regression to the existing test.',
+      fileChanges: [
+        fileOperations[0],
+        { ...fileOperations[1], content: 'export const isValid = true\n' },
+        fileOperations[2],
+      ],
+      edits: [
+        { file: 'src/index.mjs', old_string: '"./legacy.mjs"', new_string: '"./modules/constants.mjs"' },
+        { file: 'src/index.test.mjs', old_string: '// ADD CASES', new_string: [
+          'import { isValid } from "./modules/helpers/check.mjs"',
+          'assert.equal(existsSync(new URL("./legacy.mjs", import.meta.url)), false)',
+          'assert.equal(existsSync(new URL("./stale.mjs", import.meta.url)), false)',
+          `assert.equal(isValid, ${keep})`,
+        ].join('\n') },
+      ],
+    }) })
+    const observeFiles = vi.fn().mockResolvedValue(new Set<string>())
+    const { state } = await runFixLoop({
+      input: { cwd: workDir, mode: 'change', goal: 'Move constants, add a helper, remove the unused file and cover it.',
+        targetFiles: ['src/index.mjs', 'src/index.test.mjs'], fileOperations, allowEditTests: true, maxIterations: 1,
+        commands: ['node src/index.test.mjs'], observeFiles,
+      },
+      config: resolveOffloadConfig(), llmClient: { label: 'fixture', complete },
+    })
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(complete.mock.calls[0]?.[0]).toMatchObject({ responseMode: 'json' })
+    expect(complete.mock.calls[0]?.[0].prompt).toContain('<file path="src/index.test.mjs"')
+    expect(state.initialFailureScore).toBe(0)
+    expect(state.allPassed).toBe(keep)
+    if (keep) {
+      expect(state.modifiedFilesMap.size).toBe(6)
+      expect(state.unifiedDiff).toContain('--- /dev/null\n+++ b/src/modules/helpers/check.mjs')
+      expect(state.unifiedDiff).toContain('--- a/src/stale.mjs\n+++ /dev/null')
+      expect(await readFile(join(workDir, 'src/modules/constants.mjs'), 'utf8')).toBe('export const value = 7\r\n')
+      expect(await readFile(join(workDir, 'src/index.test.mjs'), 'utf8')).toContain('assert.equal(isValid, true)')
+      expect(observeFiles.mock.lastCall?.[1]).toEqual([join(workDir, 'src/legacy.mjs'), join(workDir, 'src/stale.mjs')])
+    } else {
+      expect(state.attempts[0]?.status).toBe('rolled-back')
+      expect(state.report).toContain('Verification of rolled-back changes')
+      expect(state.report).toContain('FAIL `node src/index.test.mjs` (exit=1')
+      expect(state.modifiedFilesMap.size).toBe(0)
+      expect(observeFiles).not.toHaveBeenCalled()
+      expect(await readFile(join(workDir, 'src/index.mjs'), 'utf8')).toContain('"./legacy.mjs"')
+      expect(await readFile(join(workDir, 'src/index.test.mjs'), 'utf8')).toBe(test)
+      expect(await readFile(join(workDir, 'src/legacy.mjs'), 'utf8')).toBe('export const value = 7\r\n')
+      expect(await readFile(join(workDir, 'src/stale.mjs'), 'utf8')).toBe('// To remove\n')
+      await expect(stat(join(workDir, 'src/modules'))).rejects.toMatchObject({ code: 'ENOENT' })
+    }
+  })
+
+  it('rejects the entire transaction for a missing, colliding, or protected operation', async () => {
+    await writeFile(join(workDir, 'src/a.ts'), 'export const a = 1\n')
+    await writeFile(join(workDir, 'src/a.test.ts'), 'export const expected = 1\n')
+    const edits = [{ file: 'src/a.ts', old_string: 'a = 1', new_string: 'a = 2' }]
+    const fileOperations = [{ op: 'create', file: 'src/a.ts' }] as const
+    const missing = await applyProposedEdits({ cwd: workDir, edits, fileOperations, allowEditTests: false })
+    expect(missing.rejections[0]).toContain('Required create operation missing')
+    const collision = await applyProposedEdits({ cwd: workDir, edits, fileOperations, allowEditTests: false,
+      fileChanges: [{ ...fileOperations[0], content: 'collision' }],
+    })
+    expect(collision.appliedCount).toBe(0)
+    const protectedOp = { op: 'delete', file: 'src/a.test.ts' } as const
+    const protectedTest = await applyProposedEdits({ cwd: workDir, edits, allowEditTests: false,
+      fileOperations: [protectedOp], fileChanges: [protectedOp],
+    })
+    expect(protectedTest.appliedCount).toBe(0)
+    expect(await readFile(join(workDir, 'src/a.ts'), 'utf8')).toBe('export const a = 1\n')
+    expect(await readFile(join(workDir, 'src/a.test.ts'), 'utf8')).toBe('export const expected = 1\n')
   })
 
   it('fits four primary files while preserving anchor lines and expanding the retried file', async () => {

@@ -33,16 +33,25 @@ export function createOffloadRefactorMigrateTool(ctx: Context, config: ResolvedO
       files: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Optional explicit relative targets. Without pattern or symbols, writes are limited to these files.',
+        description: 'Optional explicit relative targets. When given alone, writes are limited to these files.',
       },
       symbols: {
         type: 'array',
         items: { type: 'string' },
         description: 'Optional literal symbols/identifiers to discover call sites across the workspace.',
       },
+      reference: {
+        type: 'object', additionalProperties: false,
+        description: 'Locate references to a specific TypeScript export by compiler identity, including aliased imports.',
+        properties: {
+          declarationFile: { type: 'string', required: true },
+          exportName: { type: 'string', required: true },
+          tsconfig: { type: 'string', description: 'Optional workspace-relative project config for cross-package references.' },
+        },
+      },
       pattern: {
         type: 'string',
-        description: 'Optional JS regex pattern (without slashes) to discover target files and verify 0 residual matches after migration.',
+        description: 'Optional JS regex without slashes. Discovers targets and verifies zero residual matches. With reference, used for residual checks only.',
       },
       scopeHints: {
         type: 'array',
@@ -118,6 +127,7 @@ export function createOffloadRefactorMigrateTool(ctx: Context, config: ResolvedO
           commands,
           ...(args.files && args.files.length > 0 ? { files: args.files } : {}),
           ...(args.symbols && args.symbols.length > 0 ? { symbols: args.symbols } : {}),
+          ...(args.reference ? { reference: args.reference } : {}),
           ...(args.pattern && args.pattern.trim() ? { pattern: args.pattern.trim() } : {}),
           ...(args.scopeHints && args.scopeHints.length > 0 ? { scopeHints: args.scopeHints } : {}),
           ...(args.excludeFiles && args.excludeFiles.length > 0 ? { excludeFiles: args.excludeFiles } : {}),

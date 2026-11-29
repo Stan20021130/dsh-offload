@@ -5,9 +5,9 @@ import type { LlmTokenUsage, OffloadLlmClient } from '../../llm/client.js'
 import { buildUnifiedDiffsForFiles, runChecksSequentially, verificationImproved } from '../fix-loop/checks.js'
 import { localizeFailures } from '../fix-loop/localize.js'
 import { applyProposedEdits, generateFixPatch, restoreSnapshots } from '../fix-loop/patch.js'
-import type { AppliedFileRecord, FixLoopAttempt, FixLoopState, LlmPatchProposal } from '../fix-loop/types.js'
+import type { AppliedFileRecord, FileSnapshot, FixLoopAttempt, FixLoopState, LlmPatchProposal } from '../fix-loop/types.js'
 import { createScopedFileResolver } from '../scoped-files.js'
-import { countMigrationResiduals, discoverAndBatchMigrationTargets } from './discover.js'
+import { countMigrationResiduals, discoverAndBatchMigrationTargets, loadMigrationBatch } from './discover.js'
 import { formatMigrateReport, migrationResolved } from './formatter.js'
 import { generateMigrationBatchPatch } from './prompts.js'
 import type { MigrateBatchAttempt, MigrateState } from './types.js'
@@ -15,7 +15,7 @@ import type { MigrateBatchAttempt, MigrateState } from './types.js'
 export interface MigrateGraphDeps {
   readonly config: ResolvedOffloadConfig
   readonly llmClient: OffloadLlmClient
-  readonly recordOriginal?: (resolvedPath: string, original: string) => void
+  readonly recordOriginal?: (resolvedPath: string, original: FileSnapshot) => void
 }
 
 function addUsage(base: LlmTokenUsage, delta: LlmTokenUsage | undefined): LlmTokenUsage {
@@ -28,7 +28,7 @@ function addUsage(base: LlmTokenUsage, delta: LlmTokenUsage | undefined): LlmTok
   }
 }
 
-function mergeSnapshots(base: ReadonlyMap<string, string>, round: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+function mergeSnapshots(base: ReadonlyMap<string, FileSnapshot>, round: ReadonlyMap<string, FileSnapshot>): ReadonlyMap<string, FileSnapshot> {
   const next = new Map(base)
   for (const [path, original] of round) {
     if (!next.has(path)) next.set(path, original)
@@ -78,6 +78,8 @@ export function createMigrateGraph(deps: MigrateGraphDeps): CompiledGraph<Migrat
         allowEditTests: state.input.allowEditTests ?? false,
         batchMaxFiles: migrate.batchMaxFiles,
         batchMaxChars: migrate.batchMaxChars,
+        deferContent: true,
+        deadlineAtMs: deadlineAt(state) - verifyReserveMs,
         signal: ctx.signal,
       })
 
@@ -95,7 +97,16 @@ export function createMigrateGraph(deps: MigrateGraphDeps): CompiledGraph<Migrat
       }
     })
     .addNode('migrate_batch', async (state, ctx) => {
-      const batch = state.batches[state.nextBatchIdx]!
+      const planned = state.batches[state.nextBatchIdx]!
+      let batch
+      try {
+        batch = await loadMigrationBatch(state.input.cwd, planned, migrate.batchMaxChars, ctx.signal)
+      } catch (error) {
+        ctx.signal.throwIfAborted()
+        const attempt: MigrateBatchAttempt = { batchIndex: planned.index, status: 'patch-error', analysis: 'The discovered batch could not be loaded.',
+          editedFiles: [], note: String(error) }
+        return { nextBatchIdx: state.nextBatchIdx + 1, batchAttempts: [...state.batchAttempts, attempt] }
+      }
       const next = {
         llmCalls: state.llmCalls + 1,
         nextBatchIdx: state.nextBatchIdx + 1,
@@ -174,6 +185,7 @@ export function createMigrateGraph(deps: MigrateGraphDeps): CompiledGraph<Migrat
         checkResults: state.checkResults,
         targetFiles: [...state.modifiedFilesMap.values()].map((file) => file.file),
         expandFiles: state.expandFiles,
+        allowEditTests: state.input.allowEditTests,
         signal: ctx.signal,
       })
       const resolveAllowedFile = await createScopedFileResolver(state.input.cwd, state.scopeFiles)
@@ -312,7 +324,7 @@ export function createMigrateGraph(deps: MigrateGraphDeps): CompiledGraph<Migrat
     })
     .addNode('finalize', async (state, ctx) => {
       const residualState = async () => {
-        const residual = await countMigrationResiduals({ ...state.input, signal: ctx.signal })
+        const residual = await countMigrationResiduals({ ...state.input, signal: ctx.signal, deadlineAtMs: deadlineAt(state) - Math.min(1_000, finalizeReserveMs / 2) })
         ctx.signal.throwIfAborted()
         return {
           coverageIssues: [...new Set([...state.coverageIssues, ...residual.issues])],

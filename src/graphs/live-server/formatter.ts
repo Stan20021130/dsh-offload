@@ -1,5 +1,9 @@
 import type { LiveServerState, LiveServerStats } from './types.js'
 
+function serviceLines(services: NonNullable<LiveServerState['lastCycle']>['services']): string[] {
+  return (services ?? []).map((service) => `- ${service.name} on 127.0.0.1:${service.port}: ${service.ready ? 'ready' : service.started ? 'failed readiness' : 'not started'}, process ${service.processStopped ? 'stopped' : 'stop unconfirmed'}, port ${service.portReleased ? 'released (bind verified)' : 'release unconfirmed'}.`)
+}
+
 export function liveServerResolved(state: Readonly<LiveServerState>): boolean {
   return !state.rolledBackAll
     && state.allPassed
@@ -54,14 +58,24 @@ export function formatLiveServerReport(
 
   if (cycle) {
     lines.push('')
+    const mainPortReleased = cycle.services?.find((service) => service.name === 'main')?.portReleased ?? cycle.portReleased
     lines.push(
       `Server \`${state.input.startCommand}\` on 127.0.0.1:${cycle.port} ${cycle.booted ? `booted in ${cycle.bootDurationMs}ms` : `failed to boot (${cycle.bootError ?? 'unknown error'})`}.`,
-      `Managed processes ${cycle.processesStopped ? 'stopped' : 'stop unconfirmed'}. Port ${cycle.port} ${cycle.portReleased ? 'released (bind verified)' : 'release unconfirmed'}.`
+      `Managed processes ${cycle.processesStopped ? 'stopped' : 'stop unconfirmed'}. Port ${cycle.port} ${mainPortReleased ? 'released (bind verified)' : 'release unconfirmed'}.`
         + (cycle.stoppedCleanly ? ' Lifecycle stopped cleanly.' : ''),
     )
+    if ((cycle.services?.length ?? 0) > 1) lines.push('', 'Managed services', ...serviceLines(cycle.services))
+    if (cycle.setupResults?.length) {
+      lines.push('', 'Setup commands')
+      for (const result of cycle.setupResults) {
+        const exit = result.timedOut ? 'timed out' : `exit=${result.exitCode ?? 'unknown'}`
+        lines.push(`- ${result.passed ? 'PASS' : 'FAIL'} \`${result.command}\` (${exit}, ${result.durationMs}ms)`)
+      }
+    }
     if (cycle.verificationError) lines.push(cycle.verificationError)
     if (state.cleanupFailure) {
       lines.push(`Rejected retry on port ${state.cleanupFailure.port}. Managed processes ${processesStopped ? 'stopped' : 'stop unconfirmed'}. Port release ${portReleased ? 'verified' : 'unconfirmed'}.`)
+      if ((state.cleanupFailure.services?.length ?? 0) > 1) lines.push(...serviceLines(state.cleanupFailure.services))
     }
     if (probesTotal) {
       lines.push('', 'Live HTTP probes')

@@ -1,7 +1,9 @@
 import type { LlmTokenUsage } from '../../llm/client.js'
-import type { AppliedFileRecord, CheckCommandResult, FixLoopAttempt, LocalizedSourceFile } from '../fix-loop/types.js'
+import type { AppliedFileRecord, CheckCommandResult, FileSnapshot, FixLoopAttempt, LocalizedSourceFile } from '../fix-loop/types.js'
 
 export interface LiveProbeSpec {
+  /** Service to probe. Defaults to the primary service, named main. */
+  readonly service?: string
   /** Human-readable probe label (defaults to `METHOD /path`). */
   readonly name?: string
   /** HTTP method (default: `GET`). */
@@ -24,11 +26,37 @@ export interface LiveProbeSpec {
   readonly timeoutMs?: number
 }
 
+/** An ordered prerequisite, launched before the primary service. */
+export interface LiveServiceSpec {
+  readonly name: string
+  readonly startCommand: string
+  readonly port?: number
+  readonly readiness?: 'http' | 'tcp'
+  readonly readyPath?: string
+  readonly readyStatus?: number
+  readonly readyTimeoutMs?: number
+  /** Commands run with earlier services ready, before this service starts. */
+  readonly setupCommands?: readonly string[]
+}
+
+export interface LiveServiceResult {
+  readonly name: string
+  readonly port: number
+  readonly started: boolean
+  readonly ready: boolean
+  readonly processStopped: boolean
+  readonly portReleased: boolean
+}
+
 export interface LiveServerVerifyInput {
   /** Workspace root directory. */
   readonly cwd: string
   /** Command to launch the local server (supports `{{PORT}}`; `PORT` and `HOST=127.0.0.1` are injected in env). */
   readonly startCommand: string
+  /** Dependencies start in order and stay alive until verification ends. */
+  readonly services?: readonly LiveServiceSpec[]
+  /** Commands run after dependencies are ready, before the primary service starts. */
+  readonly setupCommands?: readonly string[]
   /** Sequential HTTP probes to run against the live server. */
   readonly probes: readonly LiveProbeSpec[]
   /** Existing project checks run after the HTTP probes, with BASE_URL and PORT in env. */
@@ -79,6 +107,8 @@ export interface LiveCycleResult {
   readonly verificationError?: string
   readonly probeResults: readonly LiveProbeResult[]
   readonly commandResults: readonly CheckCommandResult[]
+  readonly setupResults?: readonly CheckCommandResult[]
+  readonly services?: readonly LiveServiceResult[]
   readonly allPassed: boolean
   readonly failedCount: number
   readonly serverLogsTail: string
@@ -112,13 +142,13 @@ export interface LiveServerState extends Record<string, unknown> {
   readonly llmCalls: number
   readonly subagentUsage: LlmTokenUsage
   readonly lastCycle?: LiveCycleResult
-  readonly cleanupFailure?: Pick<LiveCycleResult, 'port' | 'processesStopped' | 'portReleased'>
+  readonly cleanupFailure?: Pick<LiveCycleResult, 'port' | 'processesStopped' | 'portReleased' | 'services'>
   readonly allPassed: boolean
   readonly currentFailureScore: number
   readonly initialFailureScore: number
   readonly implFiles: readonly LocalizedSourceFile[]
   readonly expandFiles: readonly string[]
-  readonly initialSnapshots: ReadonlyMap<string, string>
+  readonly initialSnapshots: ReadonlyMap<string, FileSnapshot>
   readonly modifiedFilesMap: ReadonlyMap<string, AppliedFileRecord>
   readonly attempts: readonly FixLoopAttempt[]
   readonly rolledBackAll: boolean

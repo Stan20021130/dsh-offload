@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { cleanBuildLog } from '../triage/cleaner.js'
 import { parseAndClusterErrors } from '../triage/parsers.js'
-import type { CheckCommandResult } from './types.js'
+import type { CheckCommandResult, FileSnapshot } from './types.js'
 
 const MAX_CAPTURE_BYTES = 1024 * 1024
 const POWERSHELL_SYNTAX_RE = /(?:\$env:|\$LASTEXITCODE|\b(?:Remove-Item|Get-ChildItem|Select-Object|Out-String|Write-Output|Set-Location|Get-Content|ForEach-Object|Where-Object)\b)/i
@@ -350,16 +350,23 @@ function computeLineDiffOps(oldLines: readonly string[], newLines: readonly stri
 }
 
 /** Format a clean standard unified diff with 2 lines of surrounding context from exact pre/post snapshots. */
-function buildUnifiedSnapshotDiff(relFile: string, before: string, after: string, context = 2): string {
-  const oldLines = before.match(/[^\n]*\n|[^\n]+$/g) ?? []
-  const newLines = after.match(/[^\n]*\n|[^\n]+$/g) ?? []
+function buildUnifiedSnapshotDiff(relFile: string, before: string | null, after: string | null, mode = 0, context = 2): string {
+  const oldLines = before?.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const newLines = after?.match(/[^\n]*\n|[^\n]+$/g) ?? []
   const ops = computeLineDiffOps(oldLines, newLines)
 
   const changedIndices: number[] = []
   for (let i = 0; i < ops.length; i++) {
     if (ops[i]?.kind !== 'equal') changedIndices.push(i)
   }
-  if (changedIndices.length === 0) return ''
+  const quotePath = (path: string) => /[\s"\\]/.test(path) ? JSON.stringify(path) : path
+  const left = quotePath(`a/${relFile}`)
+  const right = quotePath(`b/${relFile}`)
+  const gitMode = mode & 0o100 && process.platform !== 'win32' ? '100755' : '100644'
+  const out = before === null || after === null
+    ? [`diff --git ${left} ${right}`, `${before === null ? 'new' : 'deleted'} file mode ${gitMode}`]
+    : []
+  if (changedIndices.length === 0) return out.join('\n')
 
   const hunks: Array<{ start: number; end: number }> = []
   for (const idx of changedIndices) {
@@ -373,7 +380,7 @@ function buildUnifiedSnapshotDiff(relFile: string, before: string, after: string
     }
   }
 
-  const out: string[] = [`--- a/${relFile}`, `+++ b/${relFile}`]
+  out.push(`--- ${before === null ? '/dev/null' : left}`, `+++ ${after === null ? '/dev/null' : right}`)
   for (const h of hunks) {
     const slice = ops.slice(h.start, h.end + 1)
     const first = slice[0]
@@ -404,9 +411,9 @@ function buildUnifiedSnapshotDiff(relFile: string, before: string, after: string
  */
 export async function buildUnifiedDiffsForFiles(
   _cwd: string,
-  modifiedFiles: readonly { readonly file: string; readonly resolvedPath: string }[],
-  initialSnapshots: ReadonlyMap<string, string>,
-  readCurrent: (absPath: string) => Promise<string>,
+  modifiedFiles: readonly { readonly file: string; readonly resolvedPath: string; readonly mode?: number }[],
+  initialSnapshots: ReadonlyMap<string, FileSnapshot>,
+  readCurrent: (absPath: string) => Promise<string | null>,
   signal?: AbortSignal,
 ): Promise<string> {
   if (modifiedFiles.length === 0) return ''
@@ -414,11 +421,12 @@ export async function buildUnifiedDiffsForFiles(
   const blocks: string[] = []
   for (const item of modifiedFiles) {
     signal?.throwIfAborted()
-    const before = initialSnapshots.get(item.resolvedPath)
-    if (before === undefined) throw new Error(`Missing the original snapshot of ${item.file}`)
+    const snapshot = initialSnapshots.get(item.resolvedPath)
+    if (snapshot === undefined) throw new Error(`Missing the original snapshot of ${item.file}`)
+    const before = snapshot !== null && typeof snapshot === 'object' ? snapshot.text : snapshot
     const after = await readCurrent(item.resolvedPath)
     if (before !== after) {
-      const diff = buildUnifiedSnapshotDiff(item.file, before, after, 2)
+      const diff = buildUnifiedSnapshotDiff(item.file, before, after, item.mode)
       if (diff) blocks.push(diff)
     }
   }

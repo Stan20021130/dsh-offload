@@ -44,9 +44,11 @@ export function formatFixLoopReport(
       `[${title}] RESOLVED — All verification checks passed (${passedChecks}/${totalChecks} checks, ${state.iteration} iteration${state.iteration === 1 ? '' : 's'}, ${(durationMs / 1000).toFixed(1)}s)`,
     )
   } else {
-    const status = focusedChecks.length
-      ? `${focusedChecks.length} focused checks passed. Full verification pending.`
-      : `${passedChecks}/${totalChecks} requested checks passed after ${state.iteration} iteration(s).`
+    const status = state.input.mode === 'change'
+      ? 'No proposed change passed full verification.'
+      : focusedChecks.length
+        ? `${focusedChecks.length} focused checks passed. Full verification pending.`
+        : `${passedChecks}/${totalChecks} requested checks passed after ${state.iteration} iteration(s).`
     lines.push(`[${title}] PARTIAL / UNRESOLVED — ${status}`)
   }
   if (!state.allPassed && state.stopReason === 'budget') lines.push('Stopped at the work deadline to finish the handoff.')
@@ -56,7 +58,8 @@ export function formatFixLoopReport(
   }
 
   lines.push('')
-  lines.push(state.allPassed ? 'Verification Receipt (scope is the commands listed below)' : 'Requested Verification')
+  lines.push(state.allPassed ? 'Verification Receipt (scope is the commands listed below)'
+    : state.input.mode === 'change' ? 'Baseline Verification' : 'Requested Verification')
   for (const [index, command] of state.input.commands.entries()) {
     appendCheck(lines, command, focusedChecks.length ? undefined : state.checkResults[index])
   }
@@ -68,6 +71,10 @@ export function formatFixLoopReport(
     lines.push('', 'Interrupted verification attempt')
     for (const result of state.incompleteChecks) appendCheck(lines, result.command, result)
   }
+  if (!state.allPassed && state.rejectedChecks?.length) {
+    lines.push('', 'Verification of rolled-back changes')
+    for (const result of state.rejectedChecks) appendCheck(lines, result.command, result)
+  }
 
   if (modified.length > 0) {
     lines.push('')
@@ -78,9 +85,11 @@ export function formatFixLoopReport(
       const observed = observedSet.has(rec.file) || observedSet.has(rec.resolvedPath)
       if (observed) observedCount += 1
       if (rec.reasons.length === 0) missingReasons.add(rec.file)
-      const obsTag = observed ? ' [observed: synced at latest version]' : ' [observation unavailable]'
+      const obsTag = observed
+        ? rec.deleted ? ' [observed: absent]' : ' [observed: synced at latest version]'
+        : ' [observation unavailable]'
       const reasonText = rec.reasons.length > 0 ? rec.reasons.join(' / ') : 'Root cause pending'
-      lines.push(`${idx + 1}. \`${rec.file}\`${obsTag} — ${reasonText}`)
+      lines.push(`${idx + 1}. \`${rec.file}\`${rec.deleted ? ' [deleted]' : ''}${obsTag} — ${reasonText}`)
     }
     for (const attempt of state.attempts) {
       if ((attempt.status === 'resolved' || attempt.status === 'progressed')

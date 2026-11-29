@@ -8,6 +8,7 @@ export type ToolchainKind =
   | 'go'
   | 'rust'
   | 'java'
+  | 'cpp'
   | 'generic'
 
 export type FailureCategory =

@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises'
 import type { ResolvedOffloadConfig } from '../../config.js'
 import { END, StateGraph, type CompiledGraph } from '../../engine/index.js'
 import type { OffloadLlmClient } from '../../llm/client.js'
@@ -7,8 +6,8 @@ import { parseAndClusterErrors } from '../triage/parsers.js'
 import { buildUnifiedDiffsForFiles, runChecksSequentially, verificationImproved } from './checks.js'
 import { formatFixLoopReport } from './formatter.js'
 import { localizeFailures } from './localize.js'
-import { applyProposedEdits, generateFixPatch, restoreSnapshots, type ApplyEditsOutcome } from './patch.js'
-import type { AppliedFileRecord, CheckCommandResult, FixLoopAttempt, FixLoopState } from './types.js'
+import { applyProposedEdits, generateFixPatch, readSnapshotText, restoreSnapshots, type ApplyEditsOutcome } from './patch.js'
+import type { AppliedFileRecord, CheckCommandResult, FileSnapshot, FixLoopAttempt, FixLoopState } from './types.js'
 
 const MAX_FOCUSED_MODULE_ATTEMPTS = 2
 const MAX_FOCUSED_QUEUE_LLM_CALLS = 14
@@ -25,7 +24,7 @@ export interface FixLoopGraphDeps {
     readonly title: string
     readonly run: (signal: AbortSignal, deadlineAtMs: number) => Promise<VerificationRun>
     readonly resolveAllowedFile: (path: string) => Promise<string | undefined>
-    readonly recordOriginal: (path: string, original: string) => void
+    readonly recordOriginal: (path: string, original: FileSnapshot) => void
   }
 }
 
@@ -107,17 +106,17 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
 
   return new StateGraph<FixLoopState>()
     .addNode('run_initial_checks', async (state, ctx) => {
-      const cachedFailures = state.input.mode === 'verify' ? undefined : state.input.initialCachedChecks
+      const cachedFailures = state.input.mode === undefined || state.input.mode === 'repair' ? state.input.initialCachedChecks : undefined
       const run = await runChecks(state, ctx.signal, state.input.commands, cachedFailures)
       ctx.record({
-        allPassed: run.allPassed,
+        allPassed: run.allPassed && state.input.mode !== 'change',
         failureScore: run.totalFailureScore,
         reusedCachedFailures: run.reusedCachedFailures,
       })
       return {
         checkResults: run.results,
         reusedCachedFailures: run.reusedCachedFailures,
-        allPassed: run.allPassed,
+        allPassed: run.allPassed && state.input.mode !== 'change',
         initialFailureScore: run.totalFailureScore,
         currentFailureScore: run.totalFailureScore,
         ...(run.complete || run.repairableFailure ? {} : { stopReason: incompleteReason(state) }),
@@ -139,12 +138,14 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         localized = await localizeFailures({
           cwd: state.input.cwd,
           checkResults: state.checkResults,
-          targetFiles: state.input.targetFiles,
+          targetFiles: [...(state.input.targetFiles ?? []), ...(state.input.fileOperations ?? []).filter((op) => op.op !== 'create').map((op) => op.file)],
+          allowEditTests: state.input.allowEditTests,
+          focusedCommands: state.input.focusedCommands,
           expandFiles,
           resolveAllowedFile: deps.verification?.resolveAllowedFile,
           signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(remainingMs)]),
         })
-        if (!deps.verification && state.attempts.length === 0) focusedQueue = localized.focusedModules
+        if (!deps.verification && state.input.mode !== 'change' && !state.input.fileOperations?.length && state.attempts.length === 0) focusedQueue = localized.focusedModules
         if (nextModule) {
           const refreshed = localized.focusedModules.find((module) => module.id === nextModule.id)
           if (refreshed) focusedQueue = [{ ...refreshed, attempts: nextModule.attempts }, ...focusedQueue.slice(1)]
@@ -230,9 +231,12 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         cwd: state.input.cwd,
         edits: proposal.edits,
         allowEditTests: state.input.allowEditTests ?? false,
+        atomic: state.input.mode === 'change',
         signal: ctx.signal,
         resolveAllowedFile: deps.verification?.resolveAllowedFile,
         recordOriginal: deps.verification?.recordOriginal,
+        fileOperations: state.input.fileOperations,
+        fileChanges: proposal.fileChanges,
       })
       const editedFiles = applied.touchedFiles.map((file) => file.file)
       const attempt = (
@@ -272,7 +276,8 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         }
 
         // The initial focused score is a count of parsed excerpts, so only a live pass verifies a focused edit.
-        const verified = fastCommand ? run.allPassed : verificationImproved(run, state)
+        const change = state.input.mode === 'change' || Boolean(proposal.fileChanges?.length)
+        const verified = fastCommand || change ? run.allPassed : verificationImproved(run, state)
         const status = verified ? (!fastCommand && run.allPassed ? 'resolved' : 'progressed') : 'rolled-back'
         ctx.record({ status, checks: run.results.map((r) => r.durationMs), touchedFiles: editedFiles })
         if (!verified) {
@@ -281,7 +286,7 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
               const parsed = parseAndClusterErrors(cleanBuildLog(result.rawOutput).cleaned, 1)
               return parsed.clusters[0]?.message.slice(0, 280) ?? result.summaryLines[0] ?? `exit=${result.exitCode}`
             }).join(' / ')
-          return finishAttempt(state, attempt(status, run.totalFailureScore, note))
+          return finishAttempt(state, attempt(status, run.totalFailureScore, note), change ? { rejectedChecks: run.results } : {})
         }
 
         const accepted = finishAttempt(state, attempt(status, run.totalFailureScore), {
@@ -293,7 +298,7 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
         keep = true
         return accepted
       } finally {
-        if (!keep) await restoreSnapshots(applied.roundSnapshots)
+        if (!keep) await restoreSnapshots(applied.roundSnapshots, applied.createdDirectories)
       }
     })
     .addNode('verify_focused', async (state, ctx) => {
@@ -338,7 +343,7 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
           state.input.cwd,
           modifiedList,
           state.initialSnapshots,
-          (absPath) => readFile(absPath, { encoding: 'utf8', signal: ctx.signal }),
+          (absPath) => readSnapshotText(absPath, ctx.signal),
           ctx.signal,
         )
       } catch (error: unknown) {
@@ -347,7 +352,10 @@ export function createFixLoopGraph(deps: FixLoopGraphDeps): CompiledGraph<FixLoo
       }
 
       const observedSet = state.input.observeFiles && modifiedList.length > 0
-        ? await state.input.observeFiles(modifiedList.map((file) => file.resolvedPath))
+        ? await state.input.observeFiles(
+            modifiedList.map((file) => file.resolvedPath),
+            modifiedList.filter((file) => file.deleted).map((file) => file.resolvedPath),
+          )
         : new Set<string>()
       const observedFiles = modifiedList
         .filter((file) => observedSet.has(file.file) || observedSet.has(file.resolvedPath))

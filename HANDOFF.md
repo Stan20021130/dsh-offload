@@ -3,7 +3,7 @@
 > **交接日期** 2026-11-29
 >
 > **工作区路径**：`f:\plug`（Git 仓库已初始化，`cordis.patch.yml` 已清理无秘钥，本地网关配置已隔离至 `.gitignore` 忽略的 `cordis.patch.local.yml`）  
-> **当前状态**　四个工具已通过本地验收，类型检查、测试（**7 文件 / 92 项通过**）和构建均通过。`offload_repro_and_fix` 增加了项目测试命令的捕获和重放。第 4 节记录了真机对照及本次验收。
+> **当前工作区**　四个工具扩展了工程覆盖。修复图支持就近解析 TypeScript 别名、跨语言快验和可回滚的文件增删移动。复现图支持 TypeScript 入口与类实例场景。联调图支持有序依赖和前置命令。迁移图按预算扫描、按批读取，并可按 TypeScript 导出符号定位引用。第 4 节保留此前的真机 A/B 数据。
 > - **`offload_fix_loop`**：`N=1 / 2 / 3 / 6 / 10` 全线 **5 战全胜**（耗时 `-23% ~ -51%`、合并费用 `-26% ~ -47%`、主会话污染 `-84% ~ -90%`，全部稳定 **3 步**、0 复检）。
 > - **`offload_refactor_migrate`**：加固后 `M1`（8 文件）、`M2`（12 文件）、`M4`（8 文件 + 同文件脏改动保留 + 迁移后主 Agent 紧接二次 `edit`）三组全胜（耗时 `-11.3% ~ -44.9%`、合并费用 `-13.7% ~ -24.3%`、主污染 `-71.4% ~ -90.9%`，全绿零残留、`8/8` CAS 同步确认）；`M3` 为单文件负对照，两组均未触发迁移工具。
 > - **`offload_live_server_verify`** 新增项目 smoke / Playwright 命令支持。HTTP 超时覆盖完整响应，成功回执要求托管进程退出且端口可重新绑定。第 4.3 节保留此前 `S1` / `S2` 的 HTTP 路线对照。
@@ -267,6 +267,7 @@ pnpm run typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }; if ($LASTEXITCODE -e
 ### 下一步候选方向（均符合“强串行外部反馈循环 / 脏活麻烦活”胜负铁律）
 > 经验铁律：**凡主 Agent 能 1 步并行 `grep`/`read` 搞定的纯读任务一律不做；只做“必须多轮串行执行外部工具 + 噪音大 + 需事务清理/回滚”的重活，且先建真机 A/B，打不赢就砍。**
 
-1. **`offload_live_server_verify`** 在托管的本地服务上运行 HTTP 探针和项目检查命令。修复后重启复测，最终核实托管进程退出及端口释放。
-2. **`offload_repro_and_fix`** 支持结构化 JavaScript 用例和已有项目测试命令。命令模式先限次捕获，再固定条件重放。需要补回归时追加到已有测试文件，并实测新增用例在修前失败、修后通过。第 4.4 节记录了搜索竞态的真实对照。
-3. **`offload_refactor_migrate`（v0.4.0）** 支持跨文件语义/API 契约迁移、图内自愈和失败回滚。`RESOLVED` 需要迁移覆盖完整、验证命令全部通过，并在提供 `pattern` 时确认范围内零残留。
+1. **`offload_fix_loop`** 用 `mode:"change"` 处理基线已通过的改动请求。用 `fileOperations` 精确指定文件结构变化，用 `allowEditTests:true` 授权更新已有测试文件。结构操作和文本补丁一起经过完整检查。
+2. **`offload_live_server_verify`** 用 `services` 按序托管数据库、缓存、API 等依赖。各阶段可运行 `setupCommands`。完成后逆序停进程并重新绑定各端口验证释放。
+3. **`offload_repro_and_fix`** 支持结构化 JavaScript/TypeScript 用例和项目测试命令。命令模式先限次捕获，再固定条件重放。需要补回归时追加到已有测试文件，并实测修前失败、修后通过。
+4. **`offload_refactor_migrate`** 用 `reference` 按 TypeScript 导出符号选择迁移范围，也接受显式文件、正则、符号文本和目录。按预算覆盖文件并顺序分批处理。`RESOLVED` 需要覆盖完整、验证命令通过，并在提供 `pattern` 时确认范围内零残留。

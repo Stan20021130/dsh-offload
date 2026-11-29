@@ -183,14 +183,27 @@ describe('parseAndClusterErrors (multi-toolchain)', () => {
     expect(parsed.clusters[0]?.locations[0]).toEqual({ file: '/repo/src/Main.java', line: 42, column: 10 })
   })
 
-  it('falls back to generic heuristic parsing for unknown build tools', () => {
+  it('recognizes GCC and MSVC diagnostics alongside other toolchains', () => {
     const log = [
+      "src/lib.ts(14,5): error TS2304: Cannot find name 'value'.",
       'src/native.cpp:104:9: fatal error: missing_header.h: No such file or directory',
+      'F:\\workspace\\native.cpp(88,4): error C2338: static assertion failed',
     ].join('\n')
 
     const parsed = parseAndClusterErrors(log)
+    expect(parsed.clusters).toEqual(expect.arrayContaining([
+      expect.objectContaining({ toolchain: 'cpp', category: 'dependency-import',
+        locations: [expect.objectContaining({ file: 'src/native.cpp', line: 104, column: 9 })],
+      }),
+      expect.objectContaining({ toolchain: 'cpp', code: 'C2338' }),
+      expect.objectContaining({ toolchain: 'typescript', code: 'TS2304' }),
+    ]))
+  })
+
+  it('falls back to generic heuristic parsing for unknown build tools', () => {
+    const parsed = parseAndClusterErrors('src/native.zig:104:9: error: dependency not found')
     expect(parsed.detectedToolchain).toBe('generic')
     expect(parsed.clusters[0]?.category).toBe('dependency-import')
-    expect(parsed.clusters[0]?.locations[0]).toEqual({ file: 'src/native.cpp', line: 104, column: 9 })
+    expect(parsed.clusters[0]?.locations[0]).toEqual({ file: 'src/native.zig', line: 104, column: 9 })
   })
 })

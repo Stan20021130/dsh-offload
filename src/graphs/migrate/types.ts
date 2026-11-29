@@ -3,6 +3,7 @@ import type {
   AppliedFileRecord,
   CheckCommandResult,
   FailingAssertionItem,
+  FileSnapshot,
   FixLoopAttempt,
   LocalizedSourceFile,
 } from '../fix-loop/types.js'
@@ -18,6 +19,8 @@ export interface MigrateInput {
   readonly files?: readonly string[]
   /** Optional literal symbols or identifiers to discover affected files across the workspace. */
   readonly symbols?: readonly string[]
+  /** Select TypeScript references to one exported symbol by identity, including aliased imports. */
+  readonly reference?: { readonly declarationFile: string; readonly exportName: string; readonly tsconfig?: string }
   /** Optional regex pattern (JavaScript syntax, without surrounding slashes) to discover call sites & count residual matches. */
   readonly pattern?: string
   /** Optional relative directories or files defining the scan scope. */
@@ -42,6 +45,8 @@ export interface MigrateFileSlice {
   readonly content: string
   readonly matchedLines: readonly number[]
   readonly reason: string
+  /** Internal deferred source snapshot for bounded batch loading. */
+  readonly fingerprint?: string
 }
 
 export interface MigrateBatch {
@@ -98,7 +103,7 @@ export interface MigrateState extends Record<string, unknown> {
   readonly healImplFiles: readonly LocalizedSourceFile[]
   readonly healTestFiles: readonly LocalizedSourceFile[]
   readonly expandFiles: readonly string[]
-  readonly initialSnapshots: ReadonlyMap<string, string>
+  readonly initialSnapshots: ReadonlyMap<string, FileSnapshot>
   readonly modifiedFilesMap: ReadonlyMap<string, AppliedFileRecord>
   readonly residualMatches: number
   readonly residualFiles: readonly string[]

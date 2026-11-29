@@ -250,11 +250,92 @@ describe('Sequential transactional offload_refactor_migrate StateGraph', () => {
       llmClient: { label: 'mock-flash', complete },
     })
 
-    expect(complete).toHaveBeenCalledTimes(32)
-    expect(state.stats?.resolved).toBe(fileCount === 32)
-    expect(state.residualMatches).toBe(fileCount - 32)
+    expect(complete).toHaveBeenCalledTimes(fileCount)
+    expect(state.stats?.resolved).toBe(true)
+    expect(state.residualMatches).toBe(0)
     expect(state.residualCheckComplete).toBe(true)
-    if (fileCount > 32) expect(state.report).toContain('target limit of 32 files reached')
+    expect(state.batches.every((batch) => batch.files.every((file) => file.content === '' && file.fingerprint))).toBe(true)
+  })
+
+  it('finds and migrates a target beyond 2,500 candidates and verifies zero residual matches', async () => {
+    for (let offset = 0; offset < 2501; offset += 40) {
+      await Promise.all(Array.from({ length: Math.min(40, 2501 - offset) }, (_, i) =>
+        writeFile(join(workDir, 'src/handlers', `a${offset + i}.mjs`), 'export const unrelated = 0\n')))
+    }
+    const target = 'src/handlers/z-target.mjs'
+    await writeFile(join(workDir, target), 'export const value = oldFn(1)\n')
+    const { state } = await runRefactorMigrate({
+      input: { cwd: workDir, rule: 'Replace oldFn', pattern: 'oldFn\\(', commands: ['node --check src/handlers/z-target.mjs'] },
+      config: resolveOffloadConfig(),
+      llmClient: { label: 'fixture', complete: async () => patchReply([
+        { file: target, old_string: 'oldFn(1)', new_string: 'newFn(1)' },
+      ]) },
+    })
+    expect(state.discoveredFiles).toEqual([target])
+    expect(state.stats?.resolved).toBe(true)
+    expect(state.residualMatches).toBe(0)
+    expect(state.residualCheckComplete).toBe(true)
+  })
+
+  it('discovers a TypeScript reference through project references and aliases without selecting same-named locals', async () => {
+    const files = {
+      'tsconfig.json': JSON.stringify({ files: [], references: [{ path: './shared' }, { path: './app' }] }),
+      'shared/tsconfig.json': JSON.stringify({ compilerOptions: { composite: true, module: 'ESNext', moduleResolution: 'Bundler' }, include: ['*.ts'] }),
+      'shared/billing.ts': 'export const oldApi = (value: number) => value\nexport const newApi = (value: number) => value\n',
+      'shared/index.ts': 'export { oldApi, newApi } from "./billing.js"\n',
+      'app/tsconfig.json': JSON.stringify({ compilerOptions: { composite: true, module: 'ESNext', moduleResolution: 'Bundler',
+        baseUrl: '.', paths: { '@billing': ['../shared/index.ts'] } }, references: [{ path: '../shared' }], include: ['*.ts'] }),
+      'app/caller.ts': 'import { oldApi as charge } from "@billing"\nexport const bill = charge(42)\n',
+      'app/namespace.ts': 'import * as billing from "@billing"\nexport const bill = billing.oldApi(42)\n',
+      'app/local.ts': 'const oldApi = (value: number) => value * 2\nexport const bill = oldApi(42)\n',
+      'verify.mjs': [
+        'import assert from "node:assert/strict"',
+        'import { readFileSync } from "node:fs"',
+        'assert.match(readFileSync("app/caller.ts","utf8"), /newApi as charge/)',
+        'assert.ok(readFileSync("app/namespace.ts","utf8").includes("billing.newApi(42)"))',
+        'assert.ok(readFileSync("app/local.ts","utf8").includes("oldApi(42)"))',
+      ].join('\n'),
+    }
+    await mkdir(join(workDir, 'shared'))
+    await mkdir(join(workDir, 'app'))
+    for (const [path, source] of Object.entries(files)) await writeFile(join(workDir, path), source)
+    const complete = vi.fn(async () => patchReply([
+      { file: 'app/caller.ts', old_string: 'oldApi as charge', new_string: 'newApi as charge' },
+      { file: 'app/namespace.ts', old_string: 'billing.oldApi', new_string: 'billing.newApi' },
+    ]))
+    const { state } = await runRefactorMigrate({
+      input: { cwd: workDir, rule: 'Replace uses of the exported billing contract.', scopeHints: ['app'],
+        reference: { declarationFile: 'shared/billing.ts', exportName: 'oldApi', tsconfig: 'tsconfig.json' },
+        commands: ['node verify.mjs'],
+      },
+      config: resolveOffloadConfig(), llmClient: { label: 'fixture', complete },
+    })
+    expect(state.discoveredFiles).toEqual(['app/caller.ts', 'app/namespace.ts'])
+    expect(state.stats?.resolved).toBe(true)
+    expect(state.modifiedFilesMap.size).toBe(2)
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(await readFile(join(workDir, 'app/local.ts'), 'utf8')).toBe(files['app/local.ts'])
+  })
+
+  it('detects a later batch changed on disk and protects the concurrent edit', async () => {
+    await writeFile(join(workDir, 'a.mjs'), 'export const a = oldFn(1)\n')
+    await writeFile(join(workDir, 'b.mjs'), 'export const b = oldFn(2)\n')
+    const otherEdit = '// External change\nexport const b = oldFn(2)\n'
+    const complete = vi.fn(async () => {
+      await writeFile(join(workDir, 'b.mjs'), otherEdit)
+      return patchReply([{ file: 'a.mjs', old_string: 'oldFn(1)', new_string: 'newFn(1)' }])
+    })
+    const { state } = await runRefactorMigrate({
+      input: { cwd: workDir, rule: 'Replace oldFn', files: ['a.mjs', 'b.mjs'],
+        commands: ['node --check a.mjs', 'node --check b.mjs'], rollbackOnFailure: true,
+      },
+      config: resolveOffloadConfig({ migrate: { batchMaxFiles: 1 } }), llmClient: { label: 'fixture', complete },
+    })
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(state.stats?.resolved).toBe(false)
+    expect(state.report).toContain('Migration source changed after discovery: b.mjs')
+    expect(await readFile(join(workDir, 'a.mjs'), 'utf8')).toBe('export const a = oldFn(1)\n')
+    expect(await readFile(join(workDir, 'b.mjs'), 'utf8')).toBe(otherEdit)
   })
 
   it('keeps an invalid scope from falling back to the workspace or claiming zero residual', async () => {

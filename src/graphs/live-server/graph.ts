@@ -4,7 +4,7 @@ import { END, StateGraph, type CompiledGraph } from '../../engine/index.js'
 import type { LlmTokenUsage, OffloadLlmClient } from '../../llm/client.js'
 import { buildUnifiedDiffsForFiles } from '../fix-loop/checks.js'
 import { applyProposedEdits, restoreSnapshots } from '../fix-loop/patch.js'
-import type { AppliedFileRecord, FixLoopAttempt } from '../fix-loop/types.js'
+import type { AppliedFileRecord, FileSnapshot, FixLoopAttempt } from '../fix-loop/types.js'
 import { createScopedFileResolver } from '../scoped-files.js'
 import { formatLiveServerReport, liveServerResolved } from './formatter.js'
 import { localizeLiveServerFiles } from './localize.js'
@@ -15,7 +15,7 @@ import type { LiveCycleResult, LiveServerState } from './types.js'
 export interface LiveServerGraphDeps {
   readonly config: ResolvedOffloadConfig
   readonly llmClient?: OffloadLlmClient | (() => Promise<OffloadLlmClient>)
-  readonly recordOriginal?: (resolvedPath: string, original: string) => void
+  readonly recordOriginal?: (resolvedPath: string, original: FileSnapshot) => void
 }
 
 function addUsage(base: LlmTokenUsage, delta: LlmTokenUsage | undefined): LlmTokenUsage {
@@ -28,7 +28,7 @@ function addUsage(base: LlmTokenUsage, delta: LlmTokenUsage | undefined): LlmTok
   }
 }
 
-function mergeSnapshots(base: ReadonlyMap<string, string>, round: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+function mergeSnapshots(base: ReadonlyMap<string, FileSnapshot>, round: ReadonlyMap<string, FileSnapshot>): ReadonlyMap<string, FileSnapshot> {
   const next = new Map(base)
   for (const [p, raw] of round) {
     if (!next.has(p)) next.set(p, raw)
@@ -80,6 +80,8 @@ export function createLiveServerGraph(deps: LiveServerGraphDeps): CompiledGraph<
     runLiveServerProbeCycle({
       cwd: state.input.cwd,
       startCommand: state.input.startCommand,
+      services: state.input.services,
+      setupCommands: state.input.setupCommands,
       probes: state.input.probes,
       commands: state.input.commands,
       commandTimeoutMs: state.input.commandTimeoutMs ?? deps.config.fixLoop.checkTimeoutMs,
@@ -112,9 +114,11 @@ export function createLiveServerGraph(deps: LiveServerGraphDeps): CompiledGraph<
     .addNode('patch_and_reprobe', async (state, ctx) => {
       const nextIter = state.iteration + 1
       const cycle = state.lastCycle!
+      const services = state.input.services ?? []
       const implFiles = await localizeLiveServerFiles({
         cwd: state.input.cwd,
-        startCommand: state.input.startCommand,
+        startCommand: [state.input.startCommand, ...services.map((service) => service.startCommand)].join('\n'),
+        setupCommands: [...services.flatMap((service) => service.setupCommands ?? []), ...(state.input.setupCommands ?? [])],
         commands: state.input.commands,
         cycle,
         ...(state.input.targetFiles ? { targetFiles: state.input.targetFiles } : {}),
@@ -217,6 +221,7 @@ export function createLiveServerGraph(deps: LiveServerGraphDeps): CompiledGraph<
             subagentUsage,
             ...(!reCycle.stoppedCleanly ? { cleanupFailure: {
               port: reCycle.port, processesStopped: reCycle.processesStopped, portReleased: reCycle.portReleased,
+              services: reCycle.services,
             } } : {}),
             expandFiles: [...new Set([...state.expandFiles, ...editedFiles])],
             attempts: [...state.attempts, att],

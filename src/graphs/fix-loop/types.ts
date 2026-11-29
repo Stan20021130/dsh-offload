@@ -5,18 +5,22 @@ export interface FixLoopInput {
   readonly cwd: string
   /** Verification commands to run sequentially (e.g. `["pnpm exec tsc --noEmit", "pnpm exec vitest run ..."]`). */
   readonly commands: readonly string[]
-  /** Run checks only or repair failures. Defaults to repair. */
-  readonly mode?: 'verify' | 'repair'
+  /** Run checks, repair failures, or apply a requested change even when checks already pass. */
+  readonly mode?: 'verify' | 'repair' | 'change'
   /** High-level description of what needs to be fixed and any constraints. */
   readonly goal?: string
   /** Optional explicit files to prioritize as implementation context. */
   readonly targetFiles?: readonly string[]
+  /** Exact fast check commands keyed by relative failing test path. Final checks still run in full. */
+  readonly focusedCommands?: Readonly<Record<string, string>>
+  /** Exact set of structural operations authorized and required for this run. */
+  readonly fileOperations?: readonly FileOperation[]
   /** Allow editing test files (default: false — implementation fixes only). */
   readonly allowEditTests?: boolean
   /** Maximum sequential diagnose-patch-verify iterations (default: 4). */
   readonly maxIterations?: number
   /** Optional DSH hook emitting `fs/observed` for every modified file after edits settle. */
-  readonly observeFiles?: (resolvedPaths: readonly string[]) => Promise<ReadonlySet<string>>
+  readonly observeFiles?: (resolvedPaths: readonly string[], deletedPaths?: readonly string[]) => Promise<ReadonlySet<string>>
   /** Optional fresh failing check results captured seconds earlier in the parent session (avoids redundant initial run). */
   readonly initialCachedChecks?: ReadonlyMap<string, CheckCommandResult>
 }
@@ -66,9 +70,20 @@ export interface ProposedEdit {
   readonly reason?: string
 }
 
+export type FileOperation = { readonly op: 'create' | 'delete'; readonly file: string }
+  | { readonly op: 'rename'; readonly file: string; readonly to: string }
+
+export type ProposedFileChange = { readonly op: 'create'; readonly file: string; readonly content: string; readonly reason?: string }
+  | { readonly op: 'delete'; readonly file: string; readonly reason?: string }
+  | { readonly op: 'rename'; readonly file: string; readonly to: string; readonly content?: string; readonly reason?: string }
+
+/** Null records a path that was absent before a structural edit. */
+export type FileSnapshot = string | { readonly text: string; readonly mode: number } | null
+
 export interface LlmPatchProposal {
   readonly analysis: string
   readonly edits: readonly ProposedEdit[]
+  readonly fileChanges?: readonly ProposedFileChange[]
   readonly modelLabel: string
   readonly usage?: LlmTokenUsage
 }
@@ -78,6 +93,8 @@ export interface AppliedFileRecord {
   readonly resolvedPath: string
   readonly editsApplied: number
   readonly reasons: readonly string[]
+  readonly deleted?: boolean
+  readonly mode?: number
 }
 
 export interface FixLoopAttempt {
@@ -125,6 +142,8 @@ export interface FixLoopState extends Record<string, unknown> {
   readonly checkResults: readonly CheckCommandResult[]
   /** Full-suite receipts observed while verifying a round that could not complete. */
   readonly incompleteChecks?: readonly CheckCommandResult[]
+  /** Complete checks that led to rolling back a requested change. */
+  readonly rejectedChecks?: readonly CheckCommandResult[]
   /** Single-file checks of retained edits, pending a full-suite check of their combined state. */
   readonly focusedCheckResults?: readonly CheckCommandResult[]
   readonly stopReason?: 'budget' | 'incomplete-verification'
@@ -137,7 +156,7 @@ export interface FixLoopState extends Record<string, unknown> {
   readonly focusedQueue: readonly FocusedModuleTask[]
   readonly activeModule?: FocusedModuleTask
   readonly proposal?: LlmPatchProposal
-  readonly initialSnapshots: ReadonlyMap<string, string>
+  readonly initialSnapshots: ReadonlyMap<string, FileSnapshot>
   readonly modifiedFilesMap: ReadonlyMap<string, AppliedFileRecord>
   readonly attempts: readonly FixLoopAttempt[]
   readonly observedFiles: readonly string[]

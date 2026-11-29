@@ -2,7 +2,7 @@ import type { ResolvedOffloadConfig } from '../../config.js'
 import { GraphError, type GraphRunResult } from '../../engine/index.js'
 import type { OffloadLlmClient } from '../../llm/client.js'
 import { restoreSnapshots } from '../fix-loop/patch.js'
-import { MAX_TARGET_FILES } from './discover.js'
+import type { FileSnapshot } from '../fix-loop/types.js'
 import { createMigrateGraph } from './graph.js'
 import type { MigrateInput, MigrateState } from './types.js'
 
@@ -41,8 +41,8 @@ export async function runRefactorMigrate(options: RunMigrateOptions): Promise<Gr
   )
 
   // Keep originals available even if the graph aborts before it commits a node's state.
-  const rollbackSnapshots = new Map<string, string>()
-  const recordOriginal = (path: string, original: string) => {
+  const rollbackSnapshots = new Map<string, FileSnapshot>()
+  const recordOriginal = (path: string, original: FileSnapshot) => {
     if (!rollbackSnapshots.has(path)) rollbackSnapshots.set(path, original)
   }
   const graph = createMigrateGraph({
@@ -90,7 +90,7 @@ export async function runRefactorMigrate(options: RunMigrateOptions): Promise<Gr
   if (timeoutMs <= 0) throw new GraphError('TIMEOUT', 'Migration deadline elapsed before discovery.')
   try {
     return await graph.run(initialState, {
-      maxSteps: MAX_TARGET_FILES + maxHealIterations + 3, // Discovery, verification, and finalization.
+      maxSteps: Number.MAX_SAFE_INTEGER, // Work is bounded by the deadline and the discovered batch queue.
       timeoutMs,
       ...(options.signal ? { signal: options.signal } : {}),
     })

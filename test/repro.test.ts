@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import * as moduleApi from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -101,6 +102,74 @@ describe('offload_repro_and_fix', () => {
     expect(result.report).toContain('restricted')
     expect(complete).toHaveBeenCalledTimes(1)
     expect(await readdir(cwd)).toEqual(['total.mjs'])
+  })
+
+  it.skipIf(typeof moduleApi.registerHooks !== 'function')('reproduces and repairs a TypeScript class scenario with a project alias', async () => {
+    await mkdir(join(cwd, 'packages/cart/src'), { recursive: true })
+    const base = 'packages/cart'
+    await writeFile(join(cwd, base, 'package.json'), '{"type":"module"}')
+    await writeFile(join(cwd, base, 'tsconfig.json'), '{"compilerOptions":{"module":"NodeNext","baseUrl":"./src","paths":{"@/*":["*"]}}}')
+    await writeFile(join(cwd, base, 'src/pricing.ts'), 'export const subtotal = (quantity: number, price: number) => quantity + price\n')
+    await writeFile(join(cwd, base, 'src/cart.ts'), [
+      'import { subtotal } from "@/pricing"',
+      'export default class Cart {',
+      '  #total = 0',
+      '  constructor(readonly price: number) {}',
+      '  get total() { return this.#total }',
+      '  async add(quantity: number) {',
+      '    if (quantity < 0) throw new Error("Quantity must be non-negative")',
+      '    this.#total += subtotal(quantity, this.price)',
+      '    return this.total',
+      '  }',
+      '}',
+    ].join('\n'))
+    const complete = vi.fn()
+      .mockResolvedValueOnce({ model: 'fixture', text: JSON.stringify({
+        kind: 'scenario', exportName: 'default', initialize: 'construct', args: [3], steps: [
+          { call: 'add', args: [2], expected: 6 },
+          { call: 'add', args: [1] },
+          { read: 'total', expected: 9 },
+          { call: 'add', args: [-1], throws: 'Quantity' },
+          { read: 'total', expected: 9 },
+        ],
+      }) })
+      .mockResolvedValueOnce({ model: 'fixture', text: JSON.stringify({
+        analysis: 'Compute a subtotal from quantity multiplied by price.',
+        edits: [{ file: `${base}/src/pricing.ts`, old_string: 'quantity + price', new_string: 'quantity * price' }],
+      }) })
+    const result = await runReproAndFix({
+      input: { cwd, entryFile: `${base}/src/cart.ts`, targetFiles: [`${base}/src/pricing.ts`],
+        goal: 'Cart should multiply quantity by price and reject negative quantities.', verifyRuns: 3,
+      },
+      config: resolveOffloadConfig(), llmClient: { label: 'fixture', complete },
+    })
+    expect(result).toMatchObject({ reproduced: true, resolved: true, baselineRuns: 1, verifiedRuns: 3,
+      modifiedFiles: [`${base}/src/pricing.ts`],
+    })
+    expect(result.report).toContain('Scenario step 1 expected 6, observed 5')
+    expect(await readdir(join(cwd, base, 'src'))).toEqual(['cart.ts', 'pricing.ts'])
+  })
+
+  it.skipIf(typeof moduleApi.registerHooks !== 'function').each(['cts', 'ts'])('resolves tsconfig aliases inside a CommonJS .%s entry', async (ext) => {
+    if (ext === 'ts') await writeFile(join(cwd, 'package.json'), '{"type":"commonjs"}')
+    const entryFile = `total.${ext}`
+    await writeFile(join(cwd, 'tsconfig.json'), '{"compilerOptions":{"module":"NodeNext","baseUrl":".","paths":{"@/pricing":["./pricing.cts"]}}}')
+    await writeFile(join(cwd, entryFile), 'const { price } = require("@/pricing"); module.exports = (n: number) => price(n)\n')
+    await writeFile(join(cwd, 'pricing.cts'), 'exports.price = (n: number) => n + 1\n')
+    const complete = vi.fn()
+      .mockResolvedValueOnce({ model: 'fixture', text: JSON.stringify({
+        kind: 'calls', exportName: 'default', cases: [{ args: [3], expected: 6 }],
+      }) })
+      .mockResolvedValueOnce({ model: 'fixture', text: JSON.stringify({
+        analysis: 'Double the price.',
+        edits: [{ file: 'pricing.cts', old_string: 'n + 1', new_string: 'n * 2' }],
+      }) })
+    const result = await runReproAndFix({
+      input: { cwd, entryFile, targetFiles: ['pricing.cts'], goal: 'Return twice the input.', verifyRuns: 2 },
+      config: resolveOffloadConfig(), llmClient: { label: 'fixture', complete },
+    })
+    expect(result.report).toContain('Call 1 expected 6, observed 4')
+    expect(result).toMatchObject({ reproduced: true, resolved: true, verifiedRuns: 2 })
   })
 
   const testFile = 'total.test.mjs'

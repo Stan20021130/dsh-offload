@@ -1,8 +1,10 @@
-import { readFile, writeFile } from 'node:fs/promises'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { isUtf8 } from 'node:buffer'
+import { chmod, lstat, mkdir, open, readFile, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import type { OffloadLlmClient } from '../../llm/client.js'
+import { pathKey, relativeFile, workspaceWritePath } from '../scoped-files.js'
 import { isTestFilePath } from './localize.js'
-import type { FixLoopState, LlmPatchProposal, ProposedEdit } from './types.js'
+import type { AppliedFileRecord, FileOperation, FileSnapshot, FixLoopState, LlmPatchProposal, ProposedEdit, ProposedFileChange } from './types.js'
 
 const MAX_PROMPT_CHARS = 80_000
 
@@ -13,7 +15,7 @@ You are given:
 3. Verbatim source windows or full text of the implicated implementation files
 4. History of any prior patch attempts (never repeat a rolled-back or failed edit)
 
-Your job: map each failing assertion directly to its root cause in the provided implementation files and return ONLY ONE valid JSON object with exact literal search-and-replace edits:
+Your job: fix the diagnosed failures or implement the requested change, then return ONLY ONE valid JSON object with exact literal search-and-replace edits:
 {
   "analysis": "1-3 concise sentences explaining every root cause you found",
   "edits": [
@@ -30,6 +32,7 @@ STRICT RULES:
 - Keep internal reasoning brief and surgical: inspect ONLY the lines implicated by the failing assertions, do not over-analyze unrelated passing code.
 - Fix root causes ONLY in implementation files; NEVER edit test files unless explicitly allowed.
 - Every \`old_string\` MUST match the provided implementation file BYTE-FOR-BYTE (exact indentation, quotes, and newlines) and appear uniquely.
+- When the user prompt lists authorized file operations, include all those operations in the \`fileChanges\` array and follow the specified JSON shape.
 - Fix ALL independent root causes visible in the provided files in ONE batch of edits whenever possible so verification passes in minimum iterations.
 - Return ONLY the raw JSON object — no markdown fences, no prose outside the JSON.`
 
@@ -54,6 +57,11 @@ export function buildFixPatchPrompt(state: Readonly<FixLoopState>): string {
     append(`Goal: ${state.input.goal.slice(0, 6_000)}${state.input.goal.length > 6_000 ? ' [additional goal text omitted]' : ''}`)
   }
   append(`Allow editing test files: ${state.input.allowEditTests === true ? 'YES' : 'NO (strictly forbidden)'}`)
+  if (state.input.mode === 'change') append('Implement the requested change. The initial checks are a baseline and may already pass.')
+  if (state.input.fileOperations?.length) {
+    append(`Authorized file operations: ${JSON.stringify(state.input.fileOperations)}`)
+    append('Return fileChanges for required operations. Use {"op":"create","file":"path","content":"full file"}, {"op":"delete","file":"path"}, or {"op":"rename","file":"from","to":"destination"}. A rename may include full replacement content. Use edits for exact replacements in existing files.')
+  }
   if (state.modifiedFilesMap.size > 0) {
     const retainedFiles = [...state.modifiedFilesMap.values()].map((file) => file.file).join(', ')
     append(`Earlier rounds kept changes in: ${retainedFiles.slice(0, 600)}. Use the current source and failure evidence below.`)
@@ -124,15 +132,15 @@ function parsePatchJson(rawText: string, modelLabel: string): LlmPatchProposal {
     ? parsed['analysis'].trim()
     : 'Proposed targeted implementation fix.'
 
-  if (!Array.isArray(parsed['edits'])) {
-    throw new Error('fix-loop JSON missing `edits` array')
+  const rawEdits = parsed.edits === undefined && Array.isArray(parsed.fileChanges) ? [] : parsed.edits
+  if (!Array.isArray(rawEdits)) {
+    throw new Error('fix-loop JSON missing `edits` or `fileChanges` array')
   }
 
   const edits: ProposedEdit[] = []
-  for (const item of parsed['edits']) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-    const rec = item as Record<string, unknown>
+  for (const rec of rawEdits) {
     if (
+      rec && typeof rec === 'object' && !Array.isArray(rec) &&
       typeof rec['file'] === 'string' &&
       rec['file'].trim().length > 0 &&
       typeof rec['old_string'] === 'string' &&
@@ -146,10 +154,23 @@ function parsePatchJson(rawText: string, modelLabel: string): LlmPatchProposal {
         ...(rec['replace_all'] === true ? { replace_all: true } : {}),
         ...(typeof rec['reason'] === 'string' && rec['reason'].trim() ? { reason: rec['reason'].trim() } : {}),
       })
-    }
+    } else if (parsed.fileChanges !== undefined) throw new Error('Invalid text edit in structural patch.')
   }
 
-  return { analysis, edits, modelLabel }
+  const fileChanges: ProposedFileChange[] = []
+  if (parsed.fileChanges !== undefined) {
+    if (!Array.isArray(parsed.fileChanges)) throw new Error('fileChanges must be an array.')
+    for (const item of parsed.fileChanges) {
+      if (!item || typeof item !== 'object' || typeof item.file !== 'string' || !item.file.trim()) throw new Error('Each file operation requires its file path.')
+      const fields = { file: item.file.trim(), ...(typeof item.reason === 'string' ? { reason: item.reason } : {}) }
+      if (item.op === 'create' && typeof item.content === 'string') fileChanges.push({ ...fields, op: 'create', content: item.content })
+      else if (item.op === 'delete') fileChanges.push({ ...fields, op: 'delete' })
+      else if (item.op === 'rename' && typeof item.to === 'string' && item.to.trim()) {
+        fileChanges.push({ ...fields, op: 'rename', to: item.to.trim(), ...(typeof item.content === 'string' ? { content: item.content } : {}) })
+      } else throw new Error('Invalid create, delete, or rename operation.')
+    }
+  }
+  return { analysis, edits, modelLabel, ...(fileChanges.length ? { fileChanges } : {}) }
 }
 
 /** Single focused DeepSeek-V4.1-Flash (low) call proposing exact search-and-replace edits. */
@@ -171,6 +192,7 @@ export async function generateFixPatch(
     const response = await client.complete({
       system: FIX_PATCH_SYSTEM_PROMPT,
       prompt: buildFixPatchPrompt(state),
+      ...(state.input.fileOperations?.length ? { responseMode: 'json' as const } : {}),
       signal: controller.signal,
     })
     controller.signal.throwIfAborted()
@@ -184,13 +206,9 @@ export async function generateFixPatch(
 
 export interface ApplyEditsOutcome {
   readonly appliedCount: number
-  readonly touchedFiles: readonly {
-    readonly file: string
-    readonly resolvedPath: string
-    readonly editsApplied: number
-    readonly reasons: readonly string[]
-  }[]
-  readonly roundSnapshots: ReadonlyMap<string, string>
+  readonly touchedFiles: readonly AppliedFileRecord[]
+  readonly roundSnapshots: ReadonlyMap<string, FileSnapshot>
+  readonly createdDirectories?: readonly string[]
   readonly rejections: readonly string[]
 }
 
@@ -202,14 +220,25 @@ export interface ApplyEditsOutcome {
  * - original CRLF vs LF preservation
  * - per-round rollback snapshots
  */
-export async function applyProposedEdits(options: {
+interface ApplyEditsOptions {
   readonly cwd: string
   readonly edits: readonly ProposedEdit[]
   readonly allowEditTests: boolean
   readonly signal?: AbortSignal
   readonly resolveAllowedFile?: (resolvedPath: string) => Promise<string | undefined>
-  readonly recordOriginal?: (resolvedPath: string, original: string) => void
-}): Promise<ApplyEditsOutcome> {
+  readonly recordOriginal?: (resolvedPath: string, original: FileSnapshot) => void
+  readonly fileOperations?: readonly FileOperation[]
+  readonly fileChanges?: readonly ProposedFileChange[]
+  readonly atomic?: boolean
+}
+
+export function applyProposedEdits(options: ApplyEditsOptions): Promise<ApplyEditsOutcome> {
+  return options.fileChanges?.length || options.fileOperations?.length
+    ? applyStructuralEdits(options, options.fileChanges ?? [])
+    : applyTextEdits(options)
+}
+
+async function applyTextEdits(options: ApplyEditsOptions): Promise<ApplyEditsOutcome> {
   const { cwd, edits, allowEditTests, signal } = options
   const roundSnapshots = new Map<string, string>()
   const workingContents = new Map<string, { rel: string; original: string; text: string; hadCrlf: boolean; count: number; reasons: string[] }>()
@@ -234,6 +263,10 @@ export async function applyProposedEdits(options: {
     }
     if (!allowEditTests && isTestFilePath(rel)) {
       rejections.push(`refused edit to test file "${rel}" (allowEditTests=false)`)
+      continue
+    }
+    if (!await workspaceWritePath(cwd, absPath)) {
+      rejections.push(`refused unsafe workspace path: ${rel}`)
       continue
     }
 
@@ -283,13 +316,9 @@ export async function applyProposedEdits(options: {
     if (edit.reason) entry.reasons.push(edit.reason)
   }
 
-  // Write modified files back preserving original line endings
-  const touchedFiles: Array<{
-    readonly file: string
-    readonly resolvedPath: string
-    readonly editsApplied: number
-    readonly reasons: readonly string[]
-  }> = []
+  const touchedFiles: AppliedFileRecord[] = []
+  const rejected = () => ({ appliedCount: 0, touchedFiles: [], roundSnapshots: new Map<string, FileSnapshot>(), rejections })
+  if (options.atomic && rejections.length) return rejected()
 
   try {
     for (const [absPath, entry] of workingContents) {
@@ -299,6 +328,10 @@ export async function applyProposedEdits(options: {
       signal?.throwIfAborted()
       if (options.resolveAllowedFile && await options.resolveAllowedFile(absPath) !== absPath) {
         rejections.push(`refused write outside the allowed files: "${entry.rel}"`)
+        continue
+      }
+      if (!await workspaceWritePath(cwd, absPath) || await readSnapshotText(absPath, signal) !== entry.original) {
+        rejections.push(`file changed during patch preparation: ${entry.rel}`)
         continue
       }
       signal?.throwIfAborted()
@@ -317,18 +350,148 @@ export async function applyProposedEdits(options: {
     await restoreSnapshots(roundSnapshots)
     throw error
   }
+  if (options.atomic && rejections.length) {
+    await restoreSnapshots(roundSnapshots)
+    return rejected()
+  }
 
   return { appliedCount: touchedFiles.reduce((count, file) => count + file.editsApplied, 0), touchedFiles, roundSnapshots, rejections }
 }
 
+async function applyStructuralEdits(options: ApplyEditsOptions, changes: readonly ProposedFileChange[]): Promise<ApplyEditsOutcome> {
+  const { cwd, signal } = options
+  type PlannedChange = { change: ProposedFileChange; path: string; destination?: string; source?: { text: string; mode: number } }
+  const plan: PlannedChange[] = []
+  const used = new Set<string>()
+  const rejected = (message: string): ApplyEditsOutcome => ({ appliedCount: 0, touchedFiles: [], roundSnapshots: new Map(), rejections: [message] })
+  const operationKey = (op: FileOperation) => JSON.stringify([op.op, pathKey(resolve(cwd, op.file)), op.op === 'rename' ? pathKey(resolve(cwd, op.to)) : ''])
+  const allowed = new Set((options.fileOperations ?? []).map(operationKey))
+  const proposed = new Set(changes.map(operationKey))
+  const missing = (options.fileOperations ?? []).find((op) => !proposed.has(operationKey(op)))
+  if (missing) return rejected(`Required ${missing.op} operation missing: ${missing.file}`)
+  async function pathFor(file: string): Promise<string> {
+    let path = await workspaceWritePath(cwd, file)
+    if (path && options.resolveAllowedFile) path = await options.resolveAllowedFile(path)
+    if (!path || (!options.allowEditTests && isTestFilePath(relativeFile(cwd, path)))) throw new Error(`File operation outside the allowed scope: ${file}`)
+    if (used.has(pathKey(path))) throw new Error(`Conflicting file operations at ${file}`)
+    used.add(pathKey(path))
+    return path
+  }
+  try {
+    for (const change of changes) {
+      signal?.throwIfAborted()
+      if (!allowed.has(operationKey(change))) throw new Error(`Unauthorized ${change.op} operation: ${change.file}`)
+      const path = await pathFor(change.file)
+      const destination = change.op === 'rename' ? await pathFor(change.to) : undefined
+      if (change.op === 'create' || destination) {
+        if (await readSnapshotText(destination ?? path, signal) !== null) throw new Error(`Destination already exists: ${relativeFile(cwd, destination ?? path)}`)
+      }
+      let source
+      if (change.op !== 'create') {
+        const bytes = await readFile(path, { signal })
+        if (!isUtf8(bytes) || bytes.includes(0)) throw new Error(`Expected a UTF-8 source file: ${change.file}`)
+        source = { text: bytes.toString('utf8'), mode: (await stat(path)).mode & 0o777 }
+      }
+      plan.push({ change, path, destination, source })
+    }
+  } catch (error) {
+    signal?.throwIfAborted()
+    return rejected(String(error))
+  }
+
+  const text = await applyTextEdits({ ...options, atomic: true, recordOriginal: undefined })
+  if (text.rejections.length) return text
+  const originals = new Map(text.roundSnapshots)
+  const modified = new Map<string, AppliedFileRecord>(text.touchedFiles.map((file) => [file.resolvedPath, file]))
+  const createdDirectories: string[] = []
+  const mark = (path: string, reason: string, mode: number, deleted = false) => modified.set(path, {
+    file: relativeFile(cwd, path), resolvedPath: path, editsApplied: (modified.get(path)?.editsApplied ?? 0) + 1,
+    reasons: [...(modified.get(path)?.reasons ?? []), reason], mode, ...(deleted ? { deleted: true } : {}),
+  })
+  try {
+    for (const item of plan) {
+      signal?.throwIfAborted()
+      const { change, path, destination, source } = item
+      if (!await workspaceWritePath(cwd, path)) throw new Error(`File path changed: ${change.file}`)
+      const current = source ? await readFile(path, { encoding: 'utf8', signal }) : undefined
+      if (source && (text.roundSnapshots.get(path) ?? current) !== source.text) throw new Error(`File contents changed: ${change.file}`)
+
+      if (change.op !== 'delete') {
+        const target = destination ?? path
+        if (!await workspaceWritePath(cwd, target)) throw new Error(`Unsafe destination: ${relativeFile(cwd, target)}`)
+        const missing: string[] = []
+        for (let dir = dirname(target); relative(cwd, dir) !== ''; dir = dirname(dir)) {
+          const exists = await lstat(dir).then(() => true, (error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return false
+            throw error
+          })
+          if (exists) break
+          missing.push(dir)
+        }
+        for (const dir of missing.reverse()) {
+          signal?.throwIfAborted()
+          try {
+            await mkdir(dir)
+            createdDirectories.push(dir)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await lstat(dir)).isDirectory()) throw error
+          }
+        }
+        if (!await workspaceWritePath(cwd, target)) throw new Error(`Destination changed: ${relativeFile(cwd, target)}`)
+        const handle = await open(target, 'wx', source?.mode)
+        try {
+          originals.set(target, null)
+          await handle.writeFile(change.content ?? current!, 'utf8')
+        } finally { await handle.close() }
+        if (source) await chmod(target, source.mode)
+        mark(target, change.reason ?? (destination ? `Renamed from ${change.file}` : 'Created file'), (await stat(target)).mode)
+      }
+
+      if (source) {
+        if (!await workspaceWritePath(cwd, path) || await readFile(path, 'utf8') !== current) throw new Error(`File changed before removal: ${change.file}`)
+        await unlink(path)
+        originals.set(path, source)
+        mark(path, change.reason ?? (destination ? `Renamed to ${relativeFile(cwd, destination)}` : 'Deleted file'), source.mode, true)
+      }
+    }
+    signal?.throwIfAborted()
+    for (const [path, original] of originals) options.recordOriginal?.(path, original)
+    return { appliedCount: [...modified.values()].reduce((count, file) => count + file.editsApplied, 0), touchedFiles: [...modified.values()],
+      roundSnapshots: originals, createdDirectories, rejections: [] }
+  } catch (error) {
+    await restoreSnapshots(originals, createdDirectories)
+    signal?.throwIfAborted()
+    return rejected(String(error))
+  }
+}
+
+export async function readSnapshotText(path: string, signal?: AbortSignal): Promise<string | null> {
+  try { return await readFile(path, { encoding: 'utf8', signal }) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
 /** Restore files from a snapshot map (transactional rollback). */
-export async function restoreSnapshots(snapshots: ReadonlyMap<string, string>): Promise<void> {
+export async function restoreSnapshots(snapshots: ReadonlyMap<string, FileSnapshot>, directories: readonly string[] = []): Promise<void> {
   const failures: string[] = []
   for (const [absPath, raw] of snapshots) {
     try {
-      await writeFile(absPath, raw, 'utf8')
+      if (raw === null) {
+        await unlink(absPath).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+      } else if (typeof raw === 'string') {
+        await writeFile(absPath, raw, 'utf8')
+      } else {
+        await writeFile(absPath, raw.text, { encoding: 'utf8', mode: raw.mode })
+        await chmod(absPath, raw.mode)
+      }
     } catch {
       failures.push(absPath)
+    }
+  }
+  for (const dir of [...directories].sort((a, b) => b.length - a.length)) {
+    try { await rmdir(dir) } catch (error) {
+      if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) failures.push(dir)
     }
   }
   if (failures.length > 0) throw new Error(`Failed to restore snapshots for: ${failures.join(', ')}`)

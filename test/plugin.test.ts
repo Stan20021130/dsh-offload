@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -381,6 +381,46 @@ describe('dsh-offload v0.3 Cordis + DSH ToolsService integration', () => {
     expect(capturedLlmOpts[0]?.['maxTokens']).toBeUndefined()
   })
 
+  it('runs structural changes through ToolsService and sends present and absent observations', async () => {
+    const oldPath = join(workDir, 'legacy.mjs')
+    const newPath = join(workDir, 'replacement.mjs')
+    await writeFile(oldPath, 'export const answer = 42\n')
+    await writeFile(join(workDir, 'check.mjs'), [
+      'import assert from "node:assert/strict"',
+      'import { existsSync } from "node:fs"',
+      'assert.notEqual(existsSync("legacy.mjs"), existsSync("replacement.mjs"))',
+    ].join('\n'))
+    const operations = [{ op: 'rename', file: 'legacy.mjs', to: 'replacement.mjs' }]
+    ctx.provide('llm' as never)
+    ;(ctx as unknown as { set(k: string, v: unknown): void }).set('llm', {
+      listProviders: () => [{ id: 'deepseek-official', name: 'DeepSeek' }],
+      async *stream() {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ analysis: 'Rename the module.', fileChanges: operations }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    } as unknown as LlmRuntime)
+    ctx.provide('fs' as never)
+    ;(ctx as unknown as { set(k: string, v: unknown): void }).set('fs', {
+      resolve: async (path: string) => ({ targetKey: path, displayPath: path }),
+      stat: async ({ targetKey }: { targetKey: string }) => stat(targetKey).then(
+        () => ({ type: 'file', version: 'v1' }),
+        (error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return undefined; throw error },
+      ),
+    })
+    const observed = new Map<string, object>()
+    ;(ctx as unknown as { on(event: string, observe: (target: { targetKey: string }, observation: object) => void): void })
+      .on('fs/observed', (target, observation) => { observed.set(target.targetKey, observation) })
+    ctx.plugin(dshOffload, {})
+    const result = await runTool(new ToolExecutionPipeline(ctx), 'offload_fix_loop', {
+      cwd: workDir, mode: 'change', commands: ['node check.mjs'], goal: 'Rename the module.', fileOperations: operations,
+    })
+    expect(result.isError).toBe(false)
+    expect(result.value).toMatchObject({ resolved: true, iterations: 1, modifiedFiles: ['replacement.mjs', 'legacy.mjs'] })
+    expect(observed.get(oldPath)).toEqual({ kind: 'absent' })
+    expect(observed.get(newPath)).toEqual({ kind: 'present', version: 'v1' })
+    expect(await readFile(newPath, 'utf8')).toBe('export const answer = 42\n')
+  })
+
   it.each([true, false])('runs a smoke-only live check through ToolsService without a model route (pass=%s)', async (passing) => {
     await writeFile(join(workDir, 'server.mjs'), `
       import { createServer } from 'node:http'
@@ -398,12 +438,18 @@ describe('dsh-offload v0.3 Cordis + DSH ToolsService integration', () => {
     ctx.plugin(dshOffload, {})
     const result = await runTool(new ToolExecutionPipeline(ctx), 'offload_live_server_verify', {
       cwd: workDir, startCommand: 'node server.mjs', commands: ['node verify.mjs'],
-      goal: 'Run the existing smoke check on the managed server', ...(passing ? {} : { maxIterations: 0 }),
+      goal: 'Run the existing smoke check on the managed server',
+      ...(passing ? {
+        services: [{ name: 'api', startCommand: 'node server.mjs', readiness: 'http', readyStatus: 200 }],
+      } : { maxIterations: 0 }),
     })
     expect(result.isError).toBe(false)
     expect(result.value).toMatchObject({
       resolved: passing, llmCalls: 0, iterations: 0, probesTotal: 0, commandsPassed: passing ? 1 : 0,
       commandsTotal: 1, processesStopped: true, portReleased: true, stoppedCleanly: true,
+      services: (passing ? ['api', 'main'] : ['main']).map((name) => ({
+        name, started: true, ready: true, processStopped: true, portReleased: true,
+      })),
     })
     const report = result.content[0]?.type === 'text' ? result.content[0].text : ''
     expect(report).toContain(passing ? 'PASS `node verify.mjs` (exit=0' : 'FAIL `node verify.mjs` (exit=9')

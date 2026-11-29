@@ -1,6 +1,7 @@
 import type { ResolvedOffloadConfig } from '../../config.js'
 import type { GraphRunResult } from '../../engine/index.js'
 import { restoreSnapshots } from '../fix-loop/patch.js'
+import type { FileSnapshot } from '../fix-loop/types.js'
 import { createLiveServerGraph, type LiveServerGraphDeps } from './graph.js'
 import type { LiveServerState, LiveServerVerifyInput } from './types.js'
 
@@ -24,8 +25,8 @@ export async function runLiveServerVerify(
   options: RunLiveServerVerifyOptions,
 ): Promise<GraphRunResult<LiveServerState>> {
   const startedAtMs = options.startedAtMs ?? performance.now()
-  const originals = new Map<string, string>()
-  const recordOriginal = (resolvedPath: string, original: string): void => {
+  const originals = new Map<string, FileSnapshot>()
+  const recordOriginal = (resolvedPath: string, original: FileSnapshot): void => {
     if (!originals.has(resolvedPath)) originals.set(resolvedPath, original)
   }
 
